@@ -6,6 +6,7 @@
 - **扫码自动保存凭据**：打开独立的官方客户端窗口扫码，工具自动检测登录成功并入库；凭据主体留在 Chromium 加密存储中，额外导出备份一律用 **Windows DPAPI 加密**，绝不落明文 Cookie。
 - **自动多账户签到**：使用豆包工作自己的签到接口（`DailyCheckIn`，参数 `scene` = `campaignGroupCode`），在客户端自己的 `https://www.doubao.com` 页面上下文里通过 CDP **调用官方前端签到函数模块**（由官方请求拦截器自动附带 `a_bogus` 签名与 `agw-js-conv: str` 请求头），默认 headless 后台串行执行，后端原生幂等不重复发奖。
 - **工作区一致性**：统一共享项目目录，并可用 NTFS 目录联接（Junction）让各账号共享同一份 `skills`；修改前自动备份原目录，支持一键 `rollback`。
+- **原生任务桥（CLI / ACP，v0.2.0 新增）**：把**豆包工作本体的本地运行 Agent**（不是网页版聊天）封装成 `dwtool chat` 命令行接口和 `dwtool acp`（标准 ACP stdio 服务），让 Claude Code、Zed、OpenCode 或任何外部脚本/Agent 直接下发任务、让豆包工作去调用本机工具与命令并流式返回结果。
 - **安全可回退**：纯旁路集成，不修改 `DoubaoWork.exe` 或应用包；默认不碰你正在使用的主客户端 Profile，不自动改 PATH、不自动建后台定时任务；删除账号进回收站并带墓碑防“自动签到又把它加回来”。
 
 ---
@@ -19,6 +20,7 @@
 | 凭据加密与防明文落盘 | ✅ 已实测通过 | Windows DPAPI 回环测试通过；Profile 自身使用 `os_crypt.encrypted_key`（非 App-Bound） |
 | 目录联接共享与无损回滚 | ✅ 已实测通过 | Junction 创建、原目录备份、回滚后原文件完整恢复均有自动化测试覆盖 |
 | 扫码入库 / 多号真实签到 / 定时任务 | ✅ 单账号已实测通过 | 已在真实账号（别名 `主号`）上完成扫码入库、可见/无头实例真实签到（发放 200 额度，`quota_grant`）与幂等复跑验证；多号轮换逻辑与单号相同 |
+| 原生豆包工作任务桥（CLI / ACP 调用电脑工具） | ✅ 已实测通过 | 在隔离 Profile **headless** 模式下驱动原生界面（`doubaowork-chat`）执行 `hostname`、PowerShell `Get-Date`、`Get-PSDrive C` 等本机查询，返回真实结果；ACP 子进程握手、流式 `session/update`、多轮 `session_id` 续接与优雅退出全部通过 |
 
 > 版本参考：实测客户端 `DoubaoWork.exe` 2.43.5（Chromium `147.0.7727.149`）。运行 `dwtool doctor --probe` 可随时复查当前版本是否仍兼容。
 
@@ -57,7 +59,7 @@ python install.py
 # python install.py --add-path
 ```
 
-安装器会把 `dwtk` 运行库同步到 `~/.doubaowork-toolkit/lib/dwtk`，并在 `~/.doubaowork-toolkit/bin` 下生成 `dwtool.cmd` 和 `dwtk.cmd` 两个启动器（启动器也指向 `lib` 运行库，不绑定项目目录）。默认**不改 PATH、不建定时任务、不碰主客户端**。
+安装器会把 `dwtk` 运行库同步到 `~/.doubaowork-toolkit/lib/dwtk`，并在 `~/.doubaowork-toolkit/bin` 下生成 `dwtool.cmd`、`dwtk.cmd`、`dwchat.cmd`、`dw-acp.cmd` 启动器及 ACP 配置 `acp-config.json`（全部指向 `lib` 运行库，不绑定项目目录）。默认**不改 PATH、不建定时任务、不碰主客户端**。
 
 如果想一条命令同时装好启动器并开启登录联网自动签到：
 
@@ -147,7 +149,101 @@ dwtool schedule install --time 09:30
 
 ---
 
-## 3. 工作区一致性用法
+## 3. 外部 Agent 调用豆包工作本体：CLI `chat` 与 ACP 服务（v0.2.0 新增）
+
+这一节解决的是：**让外部 Agent 直接调用“豆包工作”本体去接收任务、操作电脑/执行本地工具，再把结果拿回去**。
+
+- **不是**走 `https://www.doubao.com/chat/` 网页版聊天（网页版 headless 会被 `shark_admin` 风控拦截 `rate limited / verify`，且网页聊天不会替你执行电脑工具）。
+- **而是**直接驱动隔离 Profile 里的豆包工作原生界面 `doubaowork://doubaowork-chat/chat`（本地运行 Agent，和桌面客户端里点“新工作任务”是同一套链路），默认在 **headless 无头模式**下运行，全程后台静默执行。
+- 不修改客户端二进制、不碰你正在使用的主客户端默认 Profile；用完可用 `dwtool stop <别名>` 关闭后台实例。
+
+### 3.1 命令行方式（适合任何脚本、Python/Node 进程或 Claude Code 等 Shell 型 Agent）
+
+```powershell
+# 1. 下发一个本机任务（默认使用主号，headless 后台运行，结果打印到 stdout，进度写 stderr）
+dwtool chat "请用 PowerShell 查询本机当前时间和主机名，汇总成两行告诉我" --account 主号 --timeout 180
+
+# 2. 要 JSON 结果（方便外部程序解析 conversation_id / session_id / 工具步骤）
+dwtool chat "查询 C 盘剩余空间，只读操作" --account 主号 --json
+
+# 3. 流式输出（边生成边打印）
+dwtool chat "检查一下 D 盘有哪些大目录，给个简要清单" --stream
+
+# 4. 从标准输入读取任务（管道友好，适合与其他 Agent 串联）
+Get-Content .\task.txt | dwtool chat - --json
+
+# 5. 多轮追问：把第一次返回的 session_id（或原生数字 conversation_id）传回 --session
+dwtool chat "把刚才查到的结果整理成三行摘要" --session <session_id>
+
+# 6. 查看桥接状态与已保存的会话映射；关闭后台无头实例
+dwtool bridge status
+dwtool bridge sessions
+dwtool stop 主号
+```
+
+常用参数说明：
+
+| 参数 | 说明 |
+|---|---|
+| `--account / -a` | 指定已保存的账号别名（默认 `主号` 或唯一保存的账号） |
+| `--session / --session-id` | 传入上次返回的 `session_id`（或豆包工作原生数字会话 ID）进行多轮续聊；默认不传则新建会话并自动分配 `session_id` |
+| `--timeout` | 单次任务最长等待秒数（默认 300；外部 Agent 调电脑操作建议设 300~600） |
+| `--permission` | 客户端内工具权限确认策略：`allow`（默认，自动点击「允许 / 允许本次」等单次许可，**不点“始终允许”**，不改全局信任设置）、`deny`（自动拒绝）、`manual`（不处理，留给人工或超时） |
+| `--visible` | 用可见窗口执行（默认 headless；调试想看豆包工作桌面动作时可加） |
+| `--json` / `--stream` | `--json` 输出结构化 JSON；`--stream` 把回复文本实时写入 stdout（两者同时用时优先 JSON） |
+| `--close-after` | 本次执行完后自动关闭由本次拉起的后台豆包工作实例 |
+
+退出码：`0` 正常完成；`2` 超时取消；`1` 执行错误；`130` Ctrl+C 手动取消。
+
+### 3.2 ACP 协议方式（Agent Client Protocol，适合 Zed / OpenCode / 支持 ACP 的客户端）
+
+`dwtool acp` 在标准输入/输出上运行**标准 ACP stdio 服务**（NDJSON JSON-RPC 2.0，协议版本 `1`）：
+
+- 支持方法：`initialize`、`authenticate`、`session/new`、`session/load`、`session/resume`、`session/prompt`、`session/cancel`、`session/set_mode`、`session/set_model`。
+- `session/prompt` 执行期间实时发送 `session/update`：
+  - `agent_message_chunk`：豆包工作回复正文的增量流；
+  - `agent_thought_chunk`：工具执行步骤、权限处理与进度状态。
+- 完成后响应 `{stopReason: "end_turn", _meta: {conversationId, durationSeconds, account}}`（超时或取消为 `"cancelled"`）。
+- 支持客户端中途发 `session/cancel` 打断正在运行的电脑任务。
+- 默认在 ACP 服务退出时自动关闭由它自己拉起的后台豆包工作实例；加 `--keep-alive` 可保留实例以便下次秒连。
+
+**一键生成外部客户端配置**（避免 `.cmd` 包装器在无 shell 启动方式下的兼容问题，直接用 `python.exe -m dwtk.cli acp`）：
+
+```powershell
+dwtool acp --print-config --account 主号
+```
+
+也可以直接查看安装器生成的现成配置：`C:\Users\<你>\.doubaowork-toolkit\bin\acp-config.json`。
+
+在 Zed 的 `settings.json` 中接入示例（路径以本机实际为准）：
+
+```json
+{
+  "agent_servers": {
+    "doubao-work": {
+      "type": "custom",
+      "command": "D:\\python\\python.exe",
+      "args": ["-m", "dwtk.cli", "acp", "--account", "主号", "--permission", "allow"],
+      "env": {
+        "PYTHONPATH": "C:\\Users\\<你>\\.doubaowork-toolkit\\lib",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}
+```
+
+在其他支持自定义 ACP Agent 的工具（如部分 OpenCode / 通用 ACP 客户端）里，直接填它的 `command / args / env` 即可；也可以在 `session/new` 的 `_meta` 中传 `{"account": "副号A"}` 动态指定某个会话用哪个豆包工作账号。
+
+### 3.3 为什么原生桥接稳定可用（与网页版方案的区别）
+
+- 网页版聊天在 headless 下走 `/chat/completion` 必被服务端风控判为 `rate limited`（`shark_admin` 要求 `verify`），强行绕过容易触发账号风险，且它不是操作电脑的工作 Agent。
+- 原生 `doubaowork-chat` 界面是豆包工作桌面端内置的本地面板，headless 下提交任务走的是豆包工作自己的本地 Agent 运行时（`agent_infra`），不会触发上述网页风控，也不会写安装目录日志（桥接启动参数已把 `--log-file` 与工作目录固定到 `~/.doubaowork-toolkit/` 内）。
+- 会话持久化：桥接 `session_id`（UUID）与豆包工作原生数字 `conversation_id` 的映射保存在 `~/.doubaowork-toolkit/bridge_sessions.json`，跨 CLI 进程、跨 ACP 服务重启都能恢复上下文。
+
+---
+
+## 4. 工作区一致性用法
 
 ```powershell
 # 1. 指定一个所有账号共用的工作区根目录（其下 skills 子目录作为共享 skills）
@@ -171,7 +267,7 @@ dwtool workspace rollback
 
 ---
 
-## 4. 回收站、墓碑与数据目录
+## 5. 回收站、墓碑与数据目录
 
 ```powershell
 dwtool remove 副号A            # 先 dwtool stop 副号A；Profile 目录整体移入回收站，UID 加入墓碑
@@ -186,7 +282,9 @@ dwtool trash purge <回收站文件名> -y  # 彻底销毁归档（不可恢复�
 
 ```text
 ~/.doubaowork-toolkit/
-├── bin/                  # dwtool.cmd / dwtk.cmd 启动器
+├── bin/                  # dwtool.cmd / dwtk.cmd / dwchat.cmd / dw-acp.cmd / acp-config.json
+├── bridge_sessions.json  # 桥接 session_id <-> 豆包工作原生 conversation_id 映射
+├── lib/                  # 自包含运行库（dwtk 包 + scheduled_entry.py）
 ├── vault/
 │   ├── profiles.json     # 非敏感元数据（别名、昵称、uid、Profile 路径、最近签到状态）
 │   ├── cookies/          # *.cookies.dpapi（DPAPI 加密的 Cookie 备份，密文落盘）
@@ -208,17 +306,18 @@ python uninstall.py --remove-task            # 连计划任务一起注销
 
 ---
 
-## 5. 安全边界与已知限制
+## 6. 安全边界与已知限制
 
 1. **不解密 Cookie 到明文**：工具的请求都在客户端自身的页面上下文里执行 `fetch(credentials='include')`，由浏览器自己带 Cookie 与网页环境，绕开外部裸请求缺失签名参数的问题。
 2. **DPAPI 绑定当前 Windows 用户**：`.cookies.dpapi` 只能在生成它的同一台机器、同一个 Windows 用户账户下解开，拷贝到别的电脑解不开。
 3. **不要和同一个 Profile 的第二个窗口强开**：Chromium 对同一个 `user-data-dir` 有单实例锁。若某个 Toolkit 实例是在本工具之外手动双击打开的（没有带 `--remote-debugging-port`），`checkin` 会提示“正在运行但无可用调试端口”，请先 `dwtool stop <别名>` 再用本工具启动。
 4. **主客户端隔离**：Toolkit 默认不把你的主客户端（`User Data` 默认目录）导入或关闭。如果你想把主号也纳入 Toolkit 管理，建议直接用 `dwtool login 主号` 在 Toolkit 的独立 Profile 里扫码一次。
 5. **平台风控**：自动签到、多账号频繁切换都可能受到服务端风控或协议限制；本工具已做串行、随机间隔与有限重试，但不承诺绕过任何验证码或风控。若遇到滑块验证，请用 `--visible` 人工处理。
+6. **原生任务桥的权限与安全边界**：`chat` / `acp` 通过豆包工作原生 Agent 调用本机工具，能力等同于你在客户端里手动给豆包工作下指令。默认权限策略 `allow` 只自动点击单次「允许 / 允许本次」类按钮（绝不自动勾选“始终允许”），不会让外部调用方永久修改你的客户端权限设置；外部 Agent 下达什么指令、允许它执行多高风险的本机命令，应由接入方自行控制（不可信场景建议用 `--permission deny` 或 `--permission manual`）。若 Profile 的客户端权限模式被改为「始终询问」之外的全放行模式，豆包工作会按该模式自行执行。
 
 ---
 
-## 6. 开发与测试
+## 7. 开发与测试
 
 纯 Python 标准库实现，零第三方依赖。运行测试：
 
