@@ -284,14 +284,22 @@ def launch_instance(
         "--remote-allow-origins=*",
         "--no-first-run",
         "--no-default-browser-check",
+        "--disable-logging",
     ]
     if headless:
         cmd.extend(["--headless=new", "--disable-gpu"])
     if extra_args:
         cmd.extend(extra_args)
 
+    # 固定工作目录到 Toolkit 自己的 tmp，并把 Chromium debug.log 重定向到 Toolkit logs，
+    # 避免客户端向安装目录（DoubaoWork/app）写 debug.log 或临时文件触发宿主安全策略拦截。
+    work_tmp = home_dir() / "tmp"
+    work_tmp.mkdir(parents=True, exist_ok=True)
+    log_dir = home_dir() / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    cmd.append(f"--log-file={log_dir / 'chrome_debug.log'}")
     creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=creationflags, cwd=str(work_tmp))
     _save_runtime_entry(str(user_data_dir), port, proc.pid)
 
     deadline = time.monotonic() + startup_timeout

@@ -61,7 +61,33 @@ def main():
     for name in ("dwtool.cmd", "dwtk.cmd"):
         (bin_dir / name).write_bytes(content.encode("mbcs", "replace"))
 
-    print(f"已生成启动器: {bin_dir / 'dwtool.cmd'}")
+    chat_content = (
+        "@echo off\r\n"
+        f'set "PYTHONPATH={lib_dir};%PYTHONPATH%"\r\n'
+        f'"{py}" -m dwtk.cli chat %*\r\n'
+    )
+    (bin_dir / "dwchat.cmd").write_bytes(chat_content.encode("mbcs", "replace"))
+
+    acp_content = (
+        "@echo off\r\n"
+        f'set "PYTHONPATH={lib_dir};%PYTHONPATH%"\r\n'
+        f'"{py}" -m dwtk.cli acp %*\r\n'
+    )
+    (bin_dir / "dw-acp.cmd").write_bytes(acp_content.encode("mbcs", "replace"))
+
+    # 为外部 ACP 客户端生成不依赖 .cmd 直接启动的配置（避免部分客户端不经过 shell 导致 .cmd 无法执行）
+    import json
+
+    acp_json = {
+        "command": py,
+        "args": ["-m", "dwtk.cli", "acp"],
+        "env": {"PYTHONPATH": str(lib_dir), "PYTHONIOENCODING": "utf-8"},
+    }
+    (bin_dir / "acp-config.json").write_text(json.dumps(acp_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    print(f"已生成启动器: {bin_dir / 'dwtool.cmd'}（另含 dwchat.cmd / dw-acp.cmd / acp-config.json）")
+    print(f"外部 Agent 调用任务示例: & \"{bin_dir / 'dwchat.cmd'}\" \"帮我查询本机当前时间\" --json")
+    print(f"ACP 接入配置: {bin_dir / 'acp-config.json'}")
     print(f"立即可用: & \"{bin_dir / 'dwtool.cmd'}\" doctor")
     if args.add_path:
         changed = add_user_path(bin_dir)
