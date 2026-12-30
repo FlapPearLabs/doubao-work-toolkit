@@ -89,6 +89,7 @@ def cmd_status(args) -> int:
     }
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
     else:
         print(f"主客户端（系统默认 Profile）: {'运行中 pid=' + str(data['main_instance']['pid']) if main_inst else '未运行'}")
         print(f"已保存账号: {data['saved_profiles']} 个；Toolkit 实例当前运行: {', '.join(data['running_profiles']) or '无'}")
@@ -281,6 +282,118 @@ def cmd_schedule(args) -> int:
     return 0
 
 
+def cmd_chat(args) -> int:
+    from .bridge import BridgeClient
+
+    text = args.prompt
+    if text is None or text == "-":
+        text = sys.stdin.read()
+    text = (text or "").strip()
+    if not text:
+        raise DWTKError("请提供任务内容：dwtool chat \"任务描述\"，或用管道传入（如 echo 任务 | dwtool chat -）")
+
+    session_id = None if args.new else args.session
+    bridge = BridgeClient(account=args.account, permission=args.permission, visible=args.visible, timeout=args.timeout)
+    stream_mode = args.stream and not args.json
+
+    def _on_chunk(delta: str):
+        if stream_mode:
+            print(delta, end="", flush=True)
+
+    def _on_status(msg: str):
+        # 进度/工具步骤/权限提示只写 stderr，保证 stdout 可干净地管道给其他 Agent
+        print(f"[dwtool] {msg}", file=sys.stderr, flush=True)
+
+    try:
+        res = bridge.prompt(
+            text,
+            session_id=session_id,
+            timeout=args.timeout,
+            on_chunk=_on_chunk,
+            on_status=_on_status,
+        )
+    except KeyboardInterrupt:
+        print("\n已取消任务。", file=sys.stderr)
+        return 130
+    finally:
+        if args.close_after:
+            bridge.close(stop_instance=True)
+
+    if args.json:
+        print(json.dumps({"ok": not res["timed_out"] and res["stop_reason"] == "end_turn", **res}, ensure_ascii=False, indent=2))
+    else:
+        if stream_mode:
+            print(flush=True)
+        else:
+            print(res["text"])
+        print(
+            f"[dwtool] 完成: account={res['account']} conversation_id={res['conversation_id'] or '-'} "
+            f"耗时={res['duration_seconds']}s stopReason={res['stop_reason']}",
+            file=sys.stderr,
+            flush=True,
+        )
+    return 0 if (not res["timed_out"] and res["stop_reason"] == "end_turn") else 2
+
+
+def cmd_bridge(args) -> int:
+    from .bridge import bridge_status, load_session_store
+
+    if args.bridge_cmd == "status":
+        st = bridge_status(account=args.account)
+        if args.json:
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+        else:
+            for ins in st["instances"]:
+                state = f"运行中 (pid={ins['pid']}, port={ins['port']})" if ins["running"] else "未运行"
+                print(f"  {ins['account']}: {state}")
+            print(f"已保存的桥接会话映射: {st['saved_bridge_sessions']} 条（停止实例用 dwtool stop <别名>）")
+        return 0
+
+    if args.bridge_cmd == "sessions":
+        store = load_session_store()
+        rows = []
+        for sid, r in sorted(store.items(), key=lambda kv: kv[1].get("updated_at", 0), reverse=True)[: (args.limit or 30)]:
+            rows.append([sid[:18] + ("…" if len(sid) > 18 else ""), r.get("account") or "-", r.get("conversation_id") or "-", (r.get("title") or "")[:24]])
+        if rows:
+            _print_table(["Session ID", "账号", "原生会话ID", "最近任务摘要"], rows)
+        else:
+            print("暂无桥接会话记录。")
+        return 0
+
+    raise DWTKError("未知 bridge 子命令")
+
+
+def cmd_acp(args) -> int:
+    from . import acp
+
+    if args.print_config:
+        cfg = acp.build_client_config(account=args.account, python_exe=args.python)
+        out = {
+            "acp_agent_server_entry": cfg,
+            "zed_style_config_example": {
+                "agent_servers": {
+                    "doubao-work": {
+                        "type": "custom",
+                        "command": cfg["command"],
+                        "args": cfg["args"],
+                        "env": cfg["env"],
+                    }
+                }
+            },
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    acp_argv = ["--permission", args.permission, "--timeout", str(args.timeout)]
+    if args.account:
+        acp_argv += ["--account", args.account]
+    if args.visible:
+        acp_argv.append("--visible")
+    if args.keep_alive:
+        acp_argv.append("--keep-alive")
+    return acp.main(acp_argv)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dwtool", description=f"豆包工作多账号 Toolkit v{VERSION}（旁路隔离 Profile，不改客户端本体）")
     p.add_argument("--version", action="version", version=f"doubao-work-toolkit {VERSION}")
@@ -359,6 +472,35 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run = ssub.add_parser("run", help="立即执行一次自动签到（默认前台可见；--via-task 走任务计划后台触发）")
     sp_run.add_argument("--via-task", action="store_true", help="通过 schtasks /Run 后台触发已安装的计划任务")
 
+    s = sub.add_parser("chat", aliases=["ask"], help="直接调用豆包工作原生 Agent 执行任务（支持本地工具/电脑操作，非网页版聊天）")
+    s.add_argument("prompt", nargs="?", help="任务指令；省略或传 - 则从标准输入读取")
+    s.add_argument("--account", "-a", default=None, help="指定已保存账号别名（默认主号或唯一账号）")
+    s.add_argument("--session", "--session-id", dest="session", default=None, help="续聊会话：可传桥接 Session ID 或原生数字 conversation_id")
+    s.add_argument("--new", action="store_true", help="忽略 --session 关联的历史，强制新建工作任务")
+    s.add_argument("--timeout", type=float, default=300.0, help="任务最长等待秒数（默认 300）")
+    s.add_argument("--permission", choices=["allow", "deny", "manual"], default="allow", help="工具权限确认策略：allow 自动点允许本次/允许（默认），deny 自动拒绝，manual 不处理")
+    s.add_argument("--visible", action="store_true", help="使用可见窗口执行（默认 headless 无头后台运行）")
+    s.add_argument("--stream", action="store_true", help="流式输出回复文本到 stdout（默认一次性输出最终结果）")
+    s.add_argument("--json", action="store_true", help="以 JSON 输出完整结果（含 conversation_id、耗时、步骤等）")
+    s.add_argument("--close-after", action="store_true", help="本次任务完成后关闭由本次启动的豆包工作后台实例")
+
+    s = sub.add_parser("bridge", help="原生任务桥状态与历史会话映射查询")
+    bsub = s.add_subparsers(dest="bridge_cmd", required=True)
+    bst = bsub.add_parser("status", help="查看账号实例运行状态与桥接会话数量")
+    bst.add_argument("--account", "-a", default=None)
+    bst.add_argument("--json", action="store_true")
+    bsess = bsub.add_parser("sessions", help="查看已保存的 Session ID 与豆包工作原生会话映射")
+    bsess.add_argument("--limit", type=int, default=30)
+
+    s = sub.add_parser("acp", help="以标准 ACP (Agent Client Protocol) stdio 服务运行，供其他 Agent 调用")
+    s.add_argument("--account", "-a", default=None, help="固定使用的已保存账号别名（也可在 session/new 的 _meta.account 指定）")
+    s.add_argument("--permission", choices=["allow", "deny", "manual"], default="allow")
+    s.add_argument("--timeout", type=float, default=600.0, help="单次任务最长执行秒数（默认 600）")
+    s.add_argument("--visible", action="store_true", help="使用可见窗口而非 headless")
+    s.add_argument("--keep-alive", action="store_true", help="ACP 服务退出时不关闭它拉起的后台豆包工作实例")
+    s.add_argument("--print-config", action="store_true", help="打印外部 ACP 客户端的配置 JSON 后退出（不启动服务）")
+    s.add_argument("--python", default=None, help="配合 --print-config：指定配置里使用的 Python 解释器路径")
+
     sub.add_parser("tool", help="中文交互式控制台（菜单式操作）")
     return p
 
@@ -373,7 +515,8 @@ def main(argv=None):
     # 支持 `dwtool <已保存别名>` 快捷切换
     known = {
         "doctor", "login", "list", "ls", "status", "switch", "open", "stop", "checkin", "audit",
-        "remove", "trash", "workspace", "schedule", "tool", "-h", "--help", "-v", "--version",
+        "remove", "trash", "workspace", "schedule", "chat", "ask", "bridge", "acp", "tool",
+        "-h", "--help", "-v", "--version",
     }
     if argv and argv[0] not in known and not argv[0].startswith("-"):
         try:
@@ -403,6 +546,10 @@ def main(argv=None):
         "trash": cmd_trash,
         "workspace": cmd_workspace,
         "schedule": cmd_schedule,
+        "chat": cmd_chat,
+        "ask": cmd_chat,
+        "bridge": cmd_bridge,
+        "acp": cmd_acp,
     }
     if args.cmd == "tool":
         from .tool import run_console
