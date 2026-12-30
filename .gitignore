@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+# 永远不要把凭据库或本地测试 Profile 提交进 Git
+.vault/
+*.dpapi
+*.cookies*
