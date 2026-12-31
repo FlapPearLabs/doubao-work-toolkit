@@ -137,3 +137,36 @@
 
 - 传输为换行分隔的 JSON-RPC 2.0（NDJSON）。`ACPServer` 直接读写二进制 `stdin.buffer` / `stdout.buffer` 并加写锁，且将 `sys.stdout` 重定向到 `_StderrProxy(sys.stderr)`，保证任何模块的 `print` 都不会污染协议流（已用真实子进程验证 stdout 逐行都是合法 JSON）。
 - `session/prompt` 放到独立工作线程执行，主循环持续读 stdin，从而能实时处理客户端发来的 `session/cancel` 通知（设置 `threading.Event`，轮询循环检测到后点击界面“停止”按钮并以 `stopReason: "cancelled"` 收尾）。
+
+## 9. v0.3.0 对齐 workbuddy 与官方签名接口查询（实测记录）
+
+### 9.1 单一数据源驱动 dw-* 启动器 / help / tools / pyproject
+
+- `dwtk/catalog.py` 的 `COMMAND_SPECS`（22 个规范命令）与 `BASE_LAUNCHERS`/`LEGACY_LAUNCHERS` 是唯一数据源：
+  - `install.py` 据此在 `<HOME>\bin` 生成 26 个 `.cmd`，内容统一为设置 `PYTHONPATH=<HOME>\lib` 后调用 `"<python>" -m dwtk.cli <预置子命令> %*`；
+  - `pyproject.toml` 的全部 script 也统一指向 `dwtk.cli:main`，靠 `catalog.resolve_shim_argv(sys.argv[0], sys.argv[1:])` 解析启动器文件名补出子命令前缀（并有幂等保护，不会重复插入子命令）；
+  - `help`、`tools --json`（直接遍历 argparse 子解析器动作提取参数 Schema）、`uninstall.py` 清理清单和 `doctor` 的 `dw_launchers` / `self_contained_lib` 检查项全部同源，避免 workbuddy 注释里提到的“别名漂移”问题。
+- `search_code` 检索 workbuddy 仓库未发现独立 `wb-tools`（只有交互控制台 `wb-tool`，0/q/Esc 面包屑返回、退出输出审计报告）。豆包 Toolkit 同时实现：`dw-tool`（交互控制台）与 `dw-tools`（Schema 清单 + `tools call`）。
+
+### 9.2 官方 AGW 签名方法查询模型 / 额度 / 技能（`insights.py`）
+
+- 网页版裸 `fetch` 不带 `a_bogus` 会返回 `code=710010702 系统错误`；即便在已打开的 `www.doubao.com` 页面上下文直接 `fetch` 也会报 710010702。正确做法是在已加载前端 Rspack 运行时（`window.__dwtkReq`）的页面里找到官方服务实例方法并调用 `await obj[method](args)`，内部走 `this.request` 自动附带签名与请求头。
+- 模块定位：`window.__dwtkReq.m` 是模块工厂表，`window.__dwtkReq.c` 是已缓存模块 `{exports}` 表；在前端代码里模型菜单方法为 `AGWGetModeModelMenu`（实测在 `req.c` 某模块导出的服务实例属性上），额度与重置卡为 `AGWGetSubscriptionQuotaSummary` / `AGWGetCardBalance`（同一服务模块），技能列表为 `AGWListUserAndFeaturedSkills`。
+- 实测结果（客户端 2.43.5）：模型菜单 22 个（含“豆包 2.1 Auto” `model_item_key=9` 上下文 256000、“豆包 2.2 Turbo” 等，含 `menu_conf` 与 `menu_conf_v2`）；额度返回 `quota_remaining_amount=400`、`quota_blance_usage` 赠送明细、`current_subscription.display`（个人订阅/免费体验）、`incentive_quota_section` 活动窗口；技能列表 28 个。
+- 踩坑与注意点：
+  1. 新 `ensure_page_target` 创建的后台标签 3 秒内 `__dwtkReq` 尚未注入；`web_session` 会等待注入，必要时显式 `Page.navigate` 到 `https://www.doubao.com/chat/` 并轮询 `__dwtkReq` 就绪（只关闭本上下文新建的标签页，只停止本上下文拉起的实例）。
+  2. 递归清洗返回 JSON 的辅助函数 `cleanMedia` 第一版误把 `typeof v !== 'object'` 的字符串/数字返回成 `null`，导致模型名/ID 全变成 null；已修正为先判 `typeof v !== 'object'` 原样返回原语，并限制递归深度 ≤16。`AGWGetPoints({is_preload:true})` 实测返回 `code=710010202`，已弃用不调用。
+  3. 原生 `chrome://doubaowork-chat/chat` 页面没有 Rspack chunk，且新任务欢迎页没有模型切换 DOM，因此 `chat` 不伪造 `--model` 参数，`models` 作为只读官方模型清单命令提供。
+- `bridge.prompt` 新增可选 `cwd` 参数（新会话注入 `[工作目录: ...]` 前缀、续聊继承并保存进会话记录），并在完成时向 `<HOME>\logs\bridge_usage.jsonl` 写入纯元数据（时间戳、账号、耗时、stop_reason、是否超时；不记 prompt/回复正文），供 `dw-usage --local` 离线统计。
+- `tools call` 的 `--args` 在 Windows 经 `.cmd` 的 `%*` 转发时内层双引号会被批处理解析破坏；因此额外支持 `--args -`（从 stdin 读 JSON）与 `--args-file <path>`，并已实测经 `dw-tools.cmd call chat --args -` 驱动豆包工作执行 PowerShell `(Get-Date).DayOfWeek.ToString()` 返回 `Thursday`（耗时约 20s）。
+
+### 9.3 `usage` 查看额度消耗明细（v0.3.0 补充，本地 biz.pak 逆向 + 实号验证）
+
+- 离线只读解析客户端 `local_webcontents\biz\biz.pak`（Chromium PAK v5，头 12 字节，资源表 6 字节/项，内容 gzip）中的 `AGW*` 与 `/alice/*` 字符串，定位到以下消耗相关接口（无需新起非必要进程，纯文件解析）：
+  - `AGWGetQuotaBalanceDetail({product_line: "membership"})` → `POST /alice/commerce/sale/subscription/quota_balance/detail/`。实测返回 `data.groups[].items[]` **逐批次额度消耗**：如两笔 `display_name="每日签到赠送"` 各 `total_amount="200"`、`used_amount="0"`、`used_percent=0`、`end_time`（各自到期时间戳 ms），以及 `summaries`、`total_remaining_amount`。前端 `product_line` 字面量值为 `"membership"`。
+  - `ListIncentiveQuotaRecords({page_size})`（非 `AGW` 前缀方法名，同样挂在服务实例上直接 `obj[method](args)` 调用）→ `POST /alice/ug/campaign/quota/records/`。实测返回每日签到入账记录：`amount="200"`, `task_code="daily_signin"`, `task_name="每日签到"`, `unit="POINT"`, `source_platform="pc"`, `create_time_ms`。这是赠送额度的发放流水，不包含任务扣减流水（消耗去向直接看各池/各批次的 `used_amount`）。
+  - `AGWGetCreditUsageHistory({size, transaction_type})` → `POST /commerce/benefit_supply/credit/get_credit_usage_history`。`transaction_type` 枚举实测出处：`ALL=0, USE=1(消耗), RECEIVE=2(领取)`。当前赠送额度测试号在该接口下返回 `items=[]`（code=0），说明它对应另一套积分账户体系；代码已做 best-effort 容错（失败/为空不影响主额度与批次明细展示）。
+  - `AGWGetActivityRewardQuota({})` → `POST /alice/commerce/sale/subscription/activity_reward_quota/`，本号实测仅返回 `service_current_time`，作为附加 `activity_reward_quota.summary_fields` 保留。
+- 注意：新增额度批次 `end_time` 示例 `1801218559279`（epoch 毫秒）转换本地时间字符串已实测正确；沙盒环境内尽量避免在 PowerShell 管道里用 `python -` 直接冷启动客户端（偶发触发客户端外壳尝试写安装目录 `debug.log`/`*.tmp` 被宿主策略拦截），改用正式 `.cmd` 入口 `dw-usage.cmd` 实测冷启动稳定通过。
+
+

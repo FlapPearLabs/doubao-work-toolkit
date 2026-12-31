@@ -7,6 +7,7 @@
 - **自动多账户签到**：使用豆包工作自己的签到接口（`DailyCheckIn`，参数 `scene` = `campaignGroupCode`），在客户端自己的 `https://www.doubao.com` 页面上下文里通过 CDP **调用官方前端签到函数模块**（由官方请求拦截器自动附带 `a_bogus` 签名与 `agw-js-conv: str` 请求头），默认 headless 后台串行执行，后端原生幂等不重复发奖。
 - **工作区一致性**：统一共享项目目录，并可用 NTFS 目录联接（Junction）让各账号共享同一份 `skills`；修改前自动备份原目录，支持一键 `rollback`。
 - **原生任务桥（CLI / ACP，v0.2.0 新增）**：把**豆包工作本体的本地运行 Agent**（不是网页版聊天）封装成 `dwtool chat` 命令行接口和 `dwtool acp`（标准 ACP stdio 服务），让 Claude Code、Zed、OpenCode 或任何外部脚本/Agent 直接下发任务、让豆包工作去调用本机工具与命令并流式返回结果。
+- **对齐 workbuddy 的 `wb-*` 命令体系（v0.3.0 新增）**：单一数据源 `dwtk/catalog.py` 统一驱动 **22 个 `dw-*` 快捷命令**（`dw-doctor` ↔ `wb-doctor`、`dw-help` ↔ `wb-help`、`dw-tools`/`dw-tool` ↔ `wb-tool` 等）与 `dwtool` 子命令；新增工具 Schema 清单与统一调用 `dwtool tools --json` / `dwtool tools call <name> --args -`（stdin 传 JSON，跨 Agent 最稳）、官方签名只读查询 `models` / `skills` / `usage`（额度、订阅、重置卡与本地桥接任务统计）、自带运行目录治理 `cleanup`、取证版 `doctor --inspect-logs`，以及交互控制台 `dw-tool`（会话结束输出操作审计报告）。面向 AI Agent 的入口说明见 [`llms.txt`](llms.txt)，完整参数手册见 [`docs/command-reference.md`](docs/command-reference.md)。
 - **安全可回退**：纯旁路集成，不修改 `DoubaoWork.exe` 或应用包；默认不碰你正在使用的主客户端 Profile，不自动改 PATH、不自动建后台定时任务；删除账号进回收站并带墓碑防“自动签到又把它加回来”。
 
 ---
@@ -21,6 +22,7 @@
 | 目录联接共享与无损回滚 | ✅ 已实测通过 | Junction 创建、原目录备份、回滚后原文件完整恢复均有自动化测试覆盖 |
 | 扫码入库 / 多号真实签到 / 定时任务 | ✅ 单账号已实测通过 | 已在真实账号（别名 `主号`）上完成扫码入库、可见/无头实例真实签到（发放 200 额度，`quota_grant`）与幂等复跑验证；多号轮换逻辑与单号相同 |
 | 原生豆包工作任务桥（CLI / ACP 调用电脑工具） | ✅ 已实测通过 | 在隔离 Profile **headless** 模式下驱动原生界面（`doubaowork-chat`）执行 `hostname`、PowerShell `Get-Date`、`Get-PSDrive C` 等本机查询，返回真实结果；ACP 子进程握手、流式 `session/update`、多轮 `session_id` 续接与优雅退出全部通过 |
+| `dw-*` 垫片体系与 `models`/`skills`/`usage`/`tools call` | ✅ v0.3.0 已实测通过 | `bin` 下 26 个 `.cmd` 启动器全部就位，`dw-doctor` 8 项全绿；`dw-models` 实查返回 22 个官方模型、`dw-skills` 返回 28 个原生技能、`dw-usage` 实查剩余额度/订阅/重置卡；`dw-chat --json` 与 `dw-tools call chat --args -` 均已实测驱动豆包工作执行 PowerShell 并返回正确结果 |
 
 > 版本参考：实测客户端 `DoubaoWork.exe` 2.43.5（Chromium `147.0.7727.149`）。运行 `dwtool doctor --probe` 可随时复查当前版本是否仍兼容。
 
@@ -326,3 +328,32 @@ python -m unittest discover -s tests -v
 ```
 
 逆向依据、接口参数出处与踩坑记录见 [`CONTEXT.md`](CONTEXT.md)。
+
+---
+
+## 8. 面向 AI Agent 的 `dw-*` 命令与工具入口（v0.3.0）
+
+安装后 `<HOME>\bin` 下会生成 26 个启动器（`dwtool` / `dwtk` / `dw` + 22 个 `dw-*` + 兼容入口 `dwchat`）。常用对照：
+
+| WorkBuddy | 豆包工作 Toolkit（子命令 / 快捷命令） | 作用 |
+|---|---|---|
+| `wb` / `workbuddy` | `dwtool` / `dwtk` / `dw` | 主命令入口 |
+| `wb-doctor` | `dw-doctor`（`dwtool doctor`） | 环境/启动器/自包含库自检，`--probe` 深度探测，`--inspect-logs` 取证 |
+| `wb-help` | `dw-help`（`dwtool help`） | 分组命令帮助，`help <cmd>` 查看单命令参数，`--json` 输出清单 |
+| `wb-tool` | `dw-tool`（`dwtool tool`） | 中文交互控制台，带会话操作审计报告 |
+| —（仓库无独立 `wb-tools`） | `dw-tools`（`dwtool tools`） | 机器可读工具 Schema（`--json`）、统一工具调用（`tools call`）、`--skills` 查原生技能 |
+| `wb-login` / `wb-list` / `wb-switch` / `wb-remove` | `dw-login` / `dw-list` / `dw-switch` / `dw-remove` | 多账号登录、列表、切换、删除（含回收站恢复/清空） |
+| `dw-checkin` / `dw-usage` / `dw-models` | `dw-checkin` / `dw-usage` / `dw-models`（另有 `dw-skills`） | 签到、额度与消耗查询（`dw-usage` 展示各类/窗口/各批次消耗进度与到期时间、签到入账流水，`--records N`、`--record-type` 可调）、官方模型与原生技能查询 |
+| `wb-chat` | `dw-chat`（`dwtool chat`，别名 `ask/run/exec`） | 直接调用豆包工作本体 Agent 操作电脑 |
+
+外部脚本或其他 Agent 最简调用（无需安装 PATH）：
+
+```powershell
+# 1) 直接派活给豆包工作（返回 JSON，含 text / session_id / conversation_id / duration_seconds / stop_reason）
+& "$env:USERPROFILE\.doubaowork-toolkit\bin\dw-chat.cmd" "查询本机主机名和当前时间" --session my-agent --json
+
+# 2) 统一工具调用：通过标准输入传 JSON，避免 Windows .cmd 转发参数时吞双引号
+'{"text":"查询 C 盘剩余空间","session":"my-agent","json":true}' | & "$env:USERPROFILE\.doubaowork-toolkit\bin\dw-tools.cmd" call chat --args -
+```
+
+也可以 `pip install -e .` 或 `python install.py --add-path`，让 Python `scripts` 或用户 PATH 直接暴露 `dw-*` 命令（`pyproject.toml` 中全部 27 个 script 均指向 `dwtk.cli:main`，由 `catalog.resolve_shim_argv` 自动按启动器文件名分发子命令）。
