@@ -46,6 +46,48 @@ def runtime_lib_dir() -> Path:
     return home_dir() / "lib"
 
 
+def _mirror_sync_package(src_pkg: Path, dst_pkg: Path) -> None:
+    """镜像同步 dwtk 包：先清理源端已不存在的旧 .py/.pyo 文件与 __pycache__，再复制，防止残留旧模块（P-106）。"""
+    ignored_names = {"__pycache__"}
+    ignored_suffixes = (".pyc", ".pyo")
+
+    src_rel_files = set()
+    for p in src_pkg.rglob("*"):
+        rel = p.relative_to(src_pkg)
+        if any(part in ignored_names for part in rel.parts) or p.name.endswith(ignored_suffixes):
+            continue
+        if p.is_file():
+            src_rel_files.add(rel)
+
+    if dst_pkg.exists():
+        caches = sorted(
+            [p for p in dst_pkg.rglob("__pycache__") if p.is_dir() and not p.is_symlink()],
+            key=lambda p: len(p.parts),
+            reverse=True,
+        )
+        for c in caches:
+            shutil.rmtree(str(c), ignore_errors=True)
+        entries = sorted(list(dst_pkg.rglob("*")), key=lambda p: len(p.parts), reverse=True)
+        for p in entries:
+            rel = p.relative_to(dst_pkg)
+            if p.is_symlink() or p.is_file():
+                if p.suffix.lower() in (".pyc", ".pyo") or rel not in src_rel_files:
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            elif p.is_dir():
+                if not (src_pkg / rel).is_dir():
+                    shutil.rmtree(str(p), ignore_errors=True)
+
+    shutil.copytree(
+        str(src_pkg),
+        str(dst_pkg),
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        dirs_exist_ok=True,
+    )
+
+
 def sync_runtime_package() -> Path:
     """把当前 dwtk 包同步到独立的运行目录 <home>/lib/dwtk，并写好独立入口脚本。
 
@@ -56,18 +98,17 @@ def sync_runtime_package() -> Path:
     lib.mkdir(parents=True, exist_ok=True)
     src_pkg = Path(__file__).resolve().parent
     dst_pkg = lib / "dwtk"
-    shutil.copytree(
-        str(src_pkg),
-        str(dst_pkg),
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-        dirs_exist_ok=True,
-    )
+    _mirror_sync_package(src_pkg, dst_pkg)
+    # 固化安装时的自定义 Home（P-105）：计划任务环境不继承用户 shell 的 DWTK_HOME；
+    # 按入口文件所在 <home>/lib/scheduled_entry.py 的上级目录推导 Home，显式 DWTK_HOME 环境变量仍优先。
     entry = lib / "scheduled_entry.py"
     entry_content = (
         "# -*- coding: utf-8 -*-\n"
         "# 独立计划任务入口：只把自身所在 lib 目录加入 sys.path，不依赖项目源码目录\n"
+        "import os\n"
         "import sys\n"
         "from pathlib import Path\n\n"
+        "os.environ['DWTK_HOME'] = os.environ.get('DWTK_HOME', '').strip() or str(Path(__file__).resolve().parent.parent)\n"
         "sys.path.insert(0, str(Path(__file__).resolve().parent))\n\n"
         "from dwtk.schedule import run_scheduled_main\n\n"
         'if __name__ == "__main__":\n'
@@ -120,11 +161,39 @@ def _remove_startup_fallback() -> bool:
     return False
 
 
+def _decode_task_bytes(raw: bytes, xml_mode: bool = False) -> str:
+    """解码 schtasks 输出字节（S-107）：/Query /XML 输出 UTF-16（带 BOM 或无 BOM），普通输出为系统 ANSI/UTF-8。"""
+    raw = raw or b""
+    if not raw:
+        return ""
+    if raw.startswith(b"\xff\xfe"):
+        return raw.decode("utf-16", "replace")
+    if raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16-be", "replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", "replace")
+    sample = raw[:256]
+    if xml_mode and sample and sample.count(b"\x00") >= max(2, len(sample) // 20):
+        return raw.decode("utf-16-le", "replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("mbcs", "replace")
+
+
 def _parse_task_xml(xml_text: str) -> dict:
-    info = {"trigger_type": "unknown", "trigger_detail": "", "command": "", "arguments": "", "working_directory": ""}
+    info = {
+        "trigger_type": "unknown",
+        "trigger_detail": "",
+        "command": "",
+        "arguments": "",
+        "working_directory": "",
+        "xml_parse_error": "",
+    }
     try:
         root = ET.fromstring(xml_text)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError) as e:
+        info["xml_parse_error"] = str(e)
         return info
     # 兼容带命名空间和不带命名空间的 XML
     def local(tag):
@@ -148,12 +217,12 @@ def _parse_task_xml(xml_text: str) -> dict:
 def task_status() -> dict:
     r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"], capture_output=True, timeout=15)
     task_scheduler_installed = r.returncode == 0
-    detail = (r.stdout or r.stderr).decode("mbcs", "replace").strip() if not task_scheduler_installed else ""
-    parsed = _parse_task_xml(r.stdout.decode("utf-8", "replace")) if task_scheduler_installed else {}
+    detail = _decode_task_bytes(r.stdout or r.stderr, xml_mode=False).strip() if not task_scheduler_installed else ""
+    parsed = _parse_task_xml(_decode_task_bytes(r.stdout, xml_mode=True)) if task_scheduler_installed else {}
     next_info = {}
     if task_scheduler_installed:
         q = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME, "/FO", "LIST"], capture_output=True, timeout=15)
-        text = (q.stdout or "").decode("mbcs", "replace")
+        text = _decode_task_bytes(q.stdout or b"", xml_mode=False)
         for line in text.splitlines():
             if ":" in line:
                 k, v = line.split(":", 1)
@@ -176,6 +245,7 @@ def task_status() -> dict:
             "command": pyw,
             "arguments": f'"{entry}"',
             "working_directory": str(home_dir() / "tmp"),
+            "xml_parse_error": "",
         }
         if not next_info.get("status"):
             next_info["status"] = "Ready（登录启动项兜底）"
@@ -298,29 +368,64 @@ def install_task(time_hhmm: Optional[str] = None) -> dict:
     }
 
 
+def _is_task_not_found_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(tok in low for tok in ("not found", "cannot find", "does not exist", "找不到", "不存在"))
+
+
 def remove_task() -> dict:
-    """同时清理计划任务与登录启动项兜底；计划任务本就不存在时幂等成功不报错。"""
-    fallback_removed = _remove_startup_fallback()
+    """同时清理计划任务与登录启动项兜底；仅在确认任务不存在时幂等成功，权限/服务错误抛 DWTKError（S-108）。"""
     q = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME], capture_output=True, timeout=15)
     if q.returncode != 0:
-        return {"removed": TASK_NAME, "task_absent": True, "fallback_removed": fallback_removed}
+        qmsg = (_decode_task_bytes(q.stdout or b"", False) + "\n" + _decode_task_bytes(q.stderr or b"", False)).strip()
+        if _is_task_not_found_text(qmsg):
+            fallback_removed = _remove_startup_fallback()
+            return {"removed": TASK_NAME, "task_absent": True, "fallback_removed": fallback_removed}
+        # 查询失败原因不明（如权限被拒、Task Scheduler 服务异常）：尝试 PowerShell 注销，但不把查询失败当成不存在
+        r = _run_powershell(
+            f"Unregister-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -Confirm:$false -ErrorAction Stop"
+        )
+        rmsg = (_decode_task_bytes(r.stderr or b"", False) + "\n" + _decode_task_bytes(r.stdout or b"", False)).strip()
+        if r.returncode != 0:
+            if _is_task_not_found_text(rmsg):
+                fallback_removed = _remove_startup_fallback()
+                return {"removed": TASK_NAME, "task_absent": True, "fallback_removed": fallback_removed}
+            raise DWTKError(
+                f"无法确认或注销计划任务 {TASK_NAME}（查询退出码 {q.returncode}: {qmsg[:200]}；注销错误: {rmsg[:200]}）"
+            )
+        fallback_removed = _remove_startup_fallback()
+        return {"removed": TASK_NAME, "task_absent": False, "fallback_removed": fallback_removed}
+
     r = _run_powershell(
         f"Unregister-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -Confirm:$false -ErrorAction Stop"
     )
     if r.returncode != 0:
-        raise DWTKError(f"注销定时任务失败: {(r.stderr or r.stdout).decode('mbcs', 'replace').strip()[:200]}")
+        rmsg = _decode_task_bytes(r.stderr or r.stdout, False).strip()
+        if _is_task_not_found_text(rmsg):
+            fallback_removed = _remove_startup_fallback()
+            return {"removed": TASK_NAME, "task_absent": True, "fallback_removed": fallback_removed}
+        raise DWTKError(f"注销定时任务失败: {rmsg[:200]}")
+    fallback_removed = _remove_startup_fallback()
     return {"removed": TASK_NAME, "task_absent": False, "fallback_removed": fallback_removed}
 
 
 def run_scheduled_task_now() -> dict:
-    """让 Windows 任务计划程序立即触发一次已注册的任务（后台独立运行，与调用终端无关）。"""
+    """让 Windows 任务计划程序立即触发一次已注册的任务；VBS 启动项兜底模式下直接本地执行签到（P-107）。"""
     st = task_status()
     if not st["installed"]:
         raise DWTKError("计划任务尚未安装。请先运行 dwtool schedule install")
+    if st.get("trigger_kind") == "startup_vbs_fallback" or not st.get("task_scheduler_installed"):
+        rc = int(run_interactive() or 0)
+        return {
+            "triggered": f"{TASK_NAME}(startup_vbs_fallback 直跑)",
+            "mode": "inline_fallback",
+            "exit_code": rc,
+            "log": str(home_dir() / "logs" / "checkin.log"),
+        }
     r = subprocess.run(["schtasks", "/Run", "/TN", TASK_NAME], capture_output=True, timeout=15)
     if r.returncode != 0:
-        raise DWTKError(f"触发计划任务失败: {(r.stderr or r.stdout).decode('mbcs', 'replace').strip()}")
-    return {"triggered": TASK_NAME, "log": str(home_dir() / "logs" / "checkin.log")}
+        raise DWTKError(f"触发计划任务失败: {_decode_task_bytes(r.stderr or r.stdout, False).strip()}")
+    return {"triggered": TASK_NAME, "mode": "task_scheduler", "log": str(home_dir() / "logs" / "checkin.log")}
 
 
 def is_network_reachable(host: str = "www.doubao.com", port: int = 443, timeout: float = 8.0) -> bool:

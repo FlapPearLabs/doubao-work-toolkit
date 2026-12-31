@@ -14,6 +14,7 @@ from .paths import (
     file_lock,
     home_dir,
     is_inside,
+    is_reparse_point,
     profiles_meta_path,
     read_json,
     sanitize_alias,
@@ -55,16 +56,96 @@ def is_tombstoned_uid(uid) -> bool:
 
 def resolve_alias(query: str, profiles: Optional[dict] = None) -> str:
     profiles = load_profiles() if profiles is None else profiles
+    query = str(query or "").strip()
     if query in profiles:
         return query
     low = query.lower()
     ci = [k for k in profiles if k.lower() == low]
     if len(ci) == 1:
         return ci[0]
+    if len(ci) > 1:
+        raise DWTKError(f"账号 '{query}' 同时匹配多个仅大小写不同的别名（{', '.join(ci)}），请使用精确大小写别名")
     uid_matches = [k for k, p in profiles.items() if str(p.get("uid") or "") == query and query]
     if len(uid_matches) == 1:
         return uid_matches[0]
+    if len(uid_matches) > 1:
+        raise DWTKError(f"UID '{query}' 同时绑定到多个别名（{', '.join(uid_matches)}），账号档案存在冲突，请先检查 profiles")
     raise DWTKError(f"找不到账号 '{query}'；可用 `dwtool list` 查看已保存账号")
+
+
+def canonical_account_identity(account_ref, profiles: Optional[dict] = None) -> str:
+    """把别名/UID/大小写变体归一化为稳定的账号身份键（优先 uid，其次规范别名小写）。"""
+    q = str(account_ref or "").strip()
+    if not q:
+        return ""
+    profs = profiles
+    if profs is None:
+        try:
+            profs = load_profiles()
+        except Exception:
+            profs = {}
+    try:
+        key = resolve_alias(q, profs)
+        prof = profs.get(key) or {}
+        uid = str(prof.get("uid") or "").strip()
+        if uid:
+            return f"uid:{uid}"
+        return f"alias:{key.lower()}"
+    except Exception:
+        return f"alias:{q.lower()}"
+
+
+def session_record_identity(rec: dict, profiles: Optional[dict] = None) -> str:
+    """会话记录自身的归属身份键（记录里有 uid 优先用 uid，否则按 account 归一）。"""
+    if not isinstance(rec, dict):
+        return ""
+    ru = str(rec.get("uid") or "").strip()
+    if ru:
+        return f"uid:{ru}"
+    return canonical_account_identity(rec.get("account"), profiles)
+
+
+def session_belongs_to_account(
+    rec: dict,
+    target_account: Optional[str],
+    target_uid: Optional[str] = None,
+    profiles: Optional[dict] = None,
+) -> tuple:
+    """全工具箱唯一的会话归属判定谓词（供 Bridge、ACP 等所有入口共用，J-101）。
+
+    规则：
+    1. 会话记录既无 uid 又无 account（空归属）一律视为归属不可信，拒绝续接/加载，绝不事后改写归属；
+    2. 双方都有 uid 时严格比较 uid（不一致即拒绝）；其余情况比较归一化身份键；
+    3. 返回 (ok, reason)。
+    """
+    if not isinstance(rec, dict):
+        return False, "会话记录不是有效的对象，归属不可信"
+    rec_uid = str(rec.get("uid") or "").strip()
+    rec_acct = str(rec.get("account") or "").strip()
+    if not rec_uid and not rec_acct:
+        return False, "会话记录未标注归属账号（account 为空），为防跨账号污染拒绝续接/加载；请为该账号换用新的 --session 名称"
+
+    tu = str(target_uid or "").strip()
+    ta = str(target_account or "").strip()
+    if not tu and not ta:
+        return False, "未能确定当前目标账号身份，拒绝访问会话"
+
+    rec_ident = session_record_identity(rec, profiles)
+    tgt_ident = f"uid:{tu}" if tu else canonical_account_identity(ta, profiles)
+    if rec_ident and tgt_ident and rec_ident == tgt_ident:
+        return True, ""
+
+    # 记录只有 alias、而目标显式给了 uid：再尝试用目标账号档案中的 uid 与 account 归一结果对齐
+    if not rec_uid and rec_acct and tu:
+        target_alias_ident = canonical_account_identity(ta, profiles)
+        if target_alias_ident and rec_ident == target_alias_ident:
+            return True, ""
+
+    shown_rec = rec_acct or f"uid={rec_uid}"
+    return (
+        False,
+        f"会话归属（{shown_rec}）与当前账号（{ta or tu}）不一致，多账号会话隔离已拒绝；请换用新的 --session 名称",
+    )
 
 
 def select_profile(account_query: Optional[str] = None, profiles: Optional[dict] = None) -> tuple:
@@ -254,6 +335,35 @@ def list_trash() -> list:
     return out
 
 
+def _trash_archive_entry(archived_to: str) -> tuple:
+    """恢复与彻底销毁共用的归档路径前置校验（H1 / S-102 / S-103）。
+
+    强制 archived_to 是 <home>/vault/.trash-data 的【词法直接子项】（根目录本身、父目录、
+    深层子目录、外部路径一律拒绝），拒绝符号链接/Junction 重解析点，并做 resolve 二次确认。
+    返回 (at_lex, tdata_root_resolved)。任何前置失败均在触碰磁盘或 JSON 记录前抛 DWTKError。
+    """
+    tdata_lex = Path(os.path.abspath(str(home_dir() / "vault" / ".trash-data")))
+    tdata_root = tdata_lex.resolve()
+    raw = str(archived_to or "").strip()
+    if not raw:
+        raise DWTKError("回收站记录缺少归档目录路径 archived_to，拒绝处理")
+    at_lex = Path(os.path.abspath(raw))
+    if at_lex == tdata_lex or at_lex.parent != tdata_lex:
+        raise DWTKError(
+            f"回收站归档路径越界（必须是 {tdata_lex} 的直接子目录，不能是 .trash-data 根目录、父目录或深层路径）: {archived_to}"
+        )
+    if not is_inside(at_lex, tdata_root):
+        raise DWTKError(f"回收站归档路径解析后越界: {archived_to}")
+    if os.path.lexists(str(at_lex)):
+        if is_reparse_point(at_lex):
+            raise DWTKError(f"回收站归档项是符号链接或 Junction 重解析点，拒绝按普通归档目录移动或删除: {at_lex}")
+        if not at_lex.is_dir():
+            raise DWTKError(f"回收站归档路径不是普通目录: {at_lex}")
+        if at_lex.resolve().parent != tdata_root:
+            raise DWTKError(f"回收站归档解析后不是 .trash-data 直接子项，拒绝处理: {at_lex}")
+    return at_lex, tdata_root
+
+
 def restore_from_trash(trash_name: str) -> str:
     safe_name = Path(trash_name).name
     if safe_name != trash_name or not safe_name.endswith(".json"):
@@ -261,47 +371,69 @@ def restore_from_trash(trash_name: str) -> str:
     trash_path = trash_dir() / safe_name
     with file_lock("vault"):
         rec = read_json(trash_path, None)
-        if not rec:
-            raise DWTKError(f"回收站记录不存在: {safe_name}")
-        tmeta = rec.pop("_trash", {})
+        if not isinstance(rec, dict) or not rec:
+            raise DWTKError(f"回收站记录不存在或内容非法: {safe_name}")
+        rec = dict(rec)
+        tmeta = dict(rec.get("_trash") or {})
         alias = sanitize_alias(rec.get("alias") or "restored")
         profiles = load_profiles()
-        if alias in profiles:
-            raise DWTKError(f"当前账号库已存在同名别名 '{alias}'，请先改名或移除后再恢复")
-        archived_from = tmeta.get("archived_from") or ""
-        archived_to = tmeta.get("archived_to") or ""
-        # 与 purge_trash 同级并更严格的路径白名单：所有移动前先完成校验，避免篡改回收站 JSON 任意搬移目录
-        profiles_root = (home_dir() / "profiles").resolve()
-        trash_data_root = (home_dir() / "vault" / ".trash-data").resolve()
+        profiles_lex = Path(os.path.abspath(str(home_dir() / "profiles")))
+        profiles_root = profiles_lex.resolve()
 
+        # 1) 冲突预检（S-106）：精确/大小写变体别名冲突、uid 已被其他在线账号占用均在任何移动前拒绝
+        ci_conflicts = [k for k in profiles if k.lower() == alias.lower()]
+        if ci_conflicts:
+            raise DWTKError(
+                f"当前账号库已存在相同（或仅大小写不同）的别名 '{ci_conflicts[0]}'，请先移除现有账号或修改回收站记录别名后再恢复"
+            )
+        uid_val = str(rec.get("uid") or "").strip()
+        if uid_val:
+            uid_conflicts = [k for k, p in profiles.items() if str(p.get("uid") or "").strip() == uid_val]
+            if uid_conflicts:
+                raise DWTKError(
+                    f"当前账号库已存在相同 uid（{uid_val}）的账号 '{uid_conflicts[0]}'，拒绝恢复重复账号档案；请先处理现有账号"
+                )
+
+        # 2) 路径与链接预检（S-102 / S-103）
+        archived_from = str(tmeta.get("archived_from") or "").strip()
+        archived_to = str(tmeta.get("archived_to") or "").strip()
+        af_lex = None
         if archived_from:
-            af_p = Path(archived_from).resolve()
-            if not is_inside(af_p, profiles_root) or af_p == profiles_root or af_p.parent != profiles_root:
-                raise DWTKError(f"回收站记录归档来源路径非法（必须位于 profiles 下的一级目录）: {archived_from}")
-        if archived_to:
-            at_p = Path(archived_to).resolve()
-            if not is_inside(at_p, trash_data_root) or at_p == trash_data_root or at_p.parent != trash_data_root:
-                raise DWTKError(f"回收站记录归档目标路径非法（必须位于 vault/.trash-data 下的一级目录）: {archived_to}")
+            af_lex = Path(os.path.abspath(archived_from))
+            if af_lex == profiles_lex or af_lex.parent != profiles_lex or not is_inside(af_lex, profiles_root):
+                raise DWTKError(f"回收站记录归档来源路径非法（必须是 profiles 下的一级子目录，不能是根或外部目录）: {archived_from}")
+            if os.path.lexists(str(af_lex)) and is_reparse_point(af_lex):
+                raise DWTKError(f"回收站原位置路径已是链接/重解析点，拒绝覆盖: {af_lex}")
 
+        at_lex = None
+        if archived_to:
+            at_lex, _ = _trash_archive_entry(archived_to)
+        elif af_lex is not None and not os.path.lexists(str(af_lex)):
+            raise DWTKError("回收站记录没有可恢复的归档目录 archived_to，且原位置目录已不存在，拒绝恢复空档案")
+
+        # 3) 预检全部通过后才执行目录搬移
         restored_from_archive = False
-        if archived_to and archived_from and os.path.isdir(archived_to):
-            if os.path.exists(archived_from):
-                raise DWTKError(f"原目录已被占用，无法原位恢复: {archived_from}")
-            os.makedirs(str(Path(archived_from).parent), exist_ok=True)
-            shutil.move(str(Path(archived_to).resolve()), str(Path(archived_from).resolve()))
-            rec["user_data_dir"] = str(Path(archived_from).resolve() / "User Data")
+        if at_lex is not None and os.path.lexists(str(at_lex)) and af_lex is not None:
+            if os.path.lexists(str(af_lex)):
+                raise DWTKError(f"原目录已被占用，无法原位恢复: {af_lex}")
+            af_lex.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(at_lex), str(af_lex))
+            rec["user_data_dir"] = str(af_lex / "User Data")
             restored_from_archive = True
+
+        if restored_from_archive and not rec.get("user_data_dir"):
+            rec["user_data_dir"] = str(af_lex / "User Data")
 
         udd_final = rec.get("user_data_dir") or ""
         if not udd_final or not is_inside(udd_final, profiles_root):
             raise DWTKError(f"回收站记录中的 user_data_dir 不在 Toolkit profiles 目录内，拒绝恢复: {udd_final}")
-        rec["user_data_dir"] = str(Path(udd_final).resolve()) if restored_from_archive else udd_final
+
+        rec.pop("_trash", None)
         profiles[alias] = rec
         save_profiles(profiles)
         tomb = load_tombstones()
-        uid = str(rec.get("uid") or "")
-        tomb["uids"] = [u for u in tomb["uids"] if str(u) != uid]
-        tomb["aliases"] = [a for a in tomb["aliases"] if a != alias]
+        tomb["uids"] = [u for u in tomb["uids"] if str(u) != uid_val]
+        tomb["aliases"] = [a for a in tomb["aliases"] if a != alias and a.lower() != alias.lower()]
         save_tombstones(tomb)
         trash_path.unlink()
         return alias
@@ -314,9 +446,17 @@ def purge_trash(trash_name: str) -> None:
     with file_lock("vault"):
         trash_path = trash_dir() / safe_name
         rec = read_json(trash_path, None)
-        if not rec:
-            raise DWTKError(f"回收站记录不存在: {safe_name}")
-        archived_to = ((rec.get("_trash") or {}).get("archived_to")) or ""
-        if archived_to and is_inside(archived_to, home_dir() / "vault" / ".trash-data"):
-            shutil.rmtree(archived_to, ignore_errors=True)
+        if not isinstance(rec, dict) or not rec:
+            raise DWTKError(f"回收站记录不存在或内容非法: {safe_name}")
+        archived_to = str(((rec.get("_trash") or {}).get("archived_to")) or "").strip()
+        if archived_to:
+            at_lex, _ = _trash_archive_entry(archived_to)
+            if os.path.lexists(str(at_lex)):
+                try:
+                    shutil.rmtree(str(at_lex), ignore_errors=False)
+                except OSError as e:
+                    raise DWTKError(f"彻底删除回收站归档目录失败，已保留回收站记录以便重试: {at_lex}（{e}）") from e
+                if os.path.lexists(str(at_lex)):
+                    raise DWTKError(f"回收站归档目录未完全删除，已保留回收站记录以便重试: {at_lex}")
+        # 只有归档目录确认已不存在（或记录本就无归档目录）时才删除 JSON 记录，杜绝孤儿化残留目录
         trash_path.unlink()

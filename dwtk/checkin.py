@@ -254,6 +254,8 @@ def run_checkin_for_profile(profile: dict, visible: bool = False, scene: Optiona
         # 确保存在真正的 https://www.doubao.com 页面（绝不回退到 chrome://doubaowork-chat）
         before_ids = {x.get("id") for x in cdp.list_targets(port)}
         t = cdp.ensure_page_target(port, f"{cdp.ORIGIN_HTTPS}/chat/")
+        if not isinstance(t, dict) or not t.get("webSocketDebuggerUrl"):
+            raise DWTKError(f"未能在端口 {port} 获取 https://www.doubao.com 签到页面的 CDP WebSocket 目标（页面创建或导航失败）")
         target_id = t.get("id")
         opened_by_us = bool(target_id) and target_id not in before_ids
         # 先确认页面已进入 https://www.doubao.com 域；模块异步分块由 _run_official_daily_checkin 内部轮询等待
@@ -302,6 +304,8 @@ def run_checkin_for_profile(profile: dict, visible: bool = False, scene: Optiona
         if opened_by_us:
             cdp.close_target(port, target_id)
         return result(status, message)
+    except DWTKError as e:
+        return result("failed", str(e))
     except Exception as e:
         return result("failed", f"执行异常: {type(e).__name__}: {e}")
     finally:

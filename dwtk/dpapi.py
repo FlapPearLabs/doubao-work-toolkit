@@ -7,7 +7,6 @@ CRYPTPROTECT_UI_FORBIDDEN 保证后台定时任务运行时不会弹窗卡死。
 
 import ctypes
 import ctypes.wintypes as wt
-from pathlib import Path
 
 from .paths import DWTKError
 
@@ -75,26 +74,3 @@ def unprotect_bytes(enc: bytes, entropy: bytes = b"doubao-work-toolkit/v1") -> b
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
         ctypes.windll.kernel32.LocalFree(out_blob.pbData)
-
-
-def write_encrypted_file(path: Path, plaintext: bytes) -> None:
-    import os
-    import tempfile
-
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    blob = protect_bytes(plaintext)
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(blob)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, str(path))
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise

@@ -12,7 +12,6 @@
 - session/set_mode、session/set_model（兼容空响应）
 """
 
-import argparse
 import json
 import sys
 import threading
@@ -21,8 +20,8 @@ from pathlib import Path
 from typing import Optional
 
 from . import VERSION, vault
-from .bridge import BridgeClient, BridgeError, create_session_record, get_session_record
-from .paths import DWTKError, home_dir
+from .bridge import BridgeClient, BridgeError, create_session_record, get_session_record, save_session_record
+from .paths import CLIArgumentParser, DWTKError, home_dir
 
 PROTOCOL_VERSION = 1
 
@@ -99,19 +98,23 @@ class ACPServer:
         self.workers = []           # 正在运行的 prompt 线程
         self.bridge_factory = bridge_factory or self._default_bridge_factory
 
-    def _session_matches_server_account(self, rec_account: Optional[str]) -> bool:
-        """校验会话记录的归属账号是否与 ACP 服务默认账号冲突（防止跨号加载串号）。"""
-        if not self.default_account or not rec_account:
-            return True
+    def _resolved_server_account(self) -> Optional[str]:
+        """解析本 ACP 服务实际服务的默认账号别名：显式 --account 优先，未指定时按主号/唯一/最早账号解析。"""
+        if self.default_account:
+            try:
+                return vault.select_profile(self.default_account)[0]
+            except Exception:
+                return self.default_account
         try:
-            srv_alias, _ = vault.select_profile(self.default_account)
+            return vault.select_profile(None)[0]
         except Exception:
-            srv_alias = self.default_account
-        try:
-            rec_alias = vault.resolve_alias(rec_account)
-        except Exception:
-            rec_alias = rec_account
-        return srv_alias == rec_alias
+            return None
+
+    def _session_matches_server_account(self, rec_or_account) -> bool:
+        """统一走 vault.session_belongs_to_account 判定会话是否属于本 ACP 服务的账号（J-101 / P-103）。"""
+        rec = rec_or_account if isinstance(rec_or_account, dict) else {"account": rec_or_account}
+        srv_alias = self._resolved_server_account() or self.default_account
+        return bool(vault.session_belongs_to_account(rec, srv_alias)[0])
 
     def _default_bridge_factory(self, account: Optional[str]) -> BridgeClient:
         return BridgeClient(
@@ -184,13 +187,35 @@ class ACPServer:
 
         if method == "session/new":
             _meta = params.get("_meta") or {}
-            acct = _meta.get("account") or self.default_account
+            meta_acct = str(_meta.get("account") or "").strip()
+            srv_acct = self._resolved_server_account()
+            # 一个 ACP 进程只绑定一个服务账号：_meta.account 若显式指定其他账号，当场明确拒绝，不产生半接通的 sessionId
+            if meta_acct and srv_acct and vault.canonical_account_identity(meta_acct) != vault.canonical_account_identity(srv_acct):
+                self._reply_err(
+                    req_id,
+                    -32602,
+                    f"session/new 的 _meta.account（'{meta_acct}'）与当前 ACP 服务绑定账号（'{srv_acct}'）不一致；"
+                    f"当前服务固定服务 '{srv_acct}'，如需使用 '{meta_acct}' 请以 --account {meta_acct} 启动新的 ACP 服务",
+                )
+                return True
+            acct = meta_acct or self.default_account or srv_acct
             bridge = self.bridge_factory(acct)
             try:
-                alias, _ = bridge.resolve_account()
+                alias, bprof = bridge.resolve_account()
             except Exception:
-                alias = acct or ""
+                alias, bprof = (acct or srv_acct or ""), {}
+            alias = str(alias or srv_acct or "").strip()
+            if not alias:
+                self._reply_err(req_id, -32602, "未能解析会话所属账号（账号库为空且未指定 --account），请先登录账号或指定 --account")
+                return True
             rec = create_session_record(alias, cwd=params.get("cwd"), title="")
+            b_uid = str((bprof or {}).get("uid") or "").strip() if isinstance(bprof, dict) else ""
+            if b_uid:
+                rec["uid"] = b_uid
+            try:
+                save_session_record(rec)
+            except Exception:
+                pass
             with self._state_lock:
                 self.sessions[rec["session_id"]] = {"record": rec, "bridge": bridge, "lock": threading.Lock()}
             self._reply_ok(req_id, {"sessionId": rec["session_id"]})
@@ -202,10 +227,11 @@ class ACPServer:
             if rec is None:
                 self._reply_err(req_id, -32602, f"未知 sessionId: {sid}")
                 return True
-            if not self._session_matches_server_account(rec.get("account")):
+            if not self._session_matches_server_account(rec):
+                srv_show = self._resolved_server_account() or self.default_account or "(未解析)"
                 self._reply_err(
                     req_id, -32602,
-                    f"会话 {sid} 属于账号 '{rec.get('account')}'，与当前 ACP 服务绑定账号 '{self.default_account}' 不一致，拒绝跨号加载",
+                    f"会话 {sid} 属于账号 '{rec.get('account') or rec.get('uid')}'，与当前 ACP 服务账号 '{srv_show}' 不一致或归属为空，拒绝加载",
                 )
                 return True
             with self._state_lock:
@@ -245,10 +271,11 @@ class ACPServer:
                     "lock": threading.Lock(),
                 }
                 self.sessions[sid] = entry
-            if not self._session_matches_server_account(entry["record"].get("account")):
+            if not self._session_matches_server_account(entry["record"]):
+                srv_show = self._resolved_server_account() or self.default_account or "(未解析)"
                 self._reply_err(
                     req_id, -32602,
-                    f"会话 {sid} 属于账号 '{entry['record'].get('account')}'，与当前 ACP 服务账号 '{self.default_account}' 不一致",
+                    f"会话 {sid} 属于账号 '{entry['record'].get('account') or entry['record'].get('uid')}'，与当前 ACP 服务账号 '{srv_show}' 不一致或归属为空",
                 )
                 return
             if not entry["lock"].acquire(blocking=False):
@@ -417,13 +444,21 @@ def build_client_config(command: Optional[str] = None, args=None, account: Optio
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="dwtool acp", description="以 ACP stdio 服务方式启动豆包工作原生任务桥")
-    ap.add_argument("--account", "-a", default=None, help="使用的已保存账号别名（默认主号或唯一账号）")
+    # ACP 的 stdout 是 NDJSON 协议通道：任何参数错误只能写 stderr 并返回退出码 1，绝不向 stdout 打 usage 或 JSON
+    ap = CLIArgumentParser(prog="dwtool acp", description="以 ACP stdio 服务方式启动豆包工作原生任务桥")
+    ap.add_argument("--account", "-a", default=None, help="绑定的已保存账号别名（默认主号或唯一账号；session/new 的 _meta.account 仅允许与该绑定账号一致）")
     ap.add_argument("--permission", default="allow", choices=["allow", "deny", "manual"], help="遇到客户端内工具权限确认时的策略")
     ap.add_argument("--visible", action="store_true", help="使用可见窗口（默认 headless 后台运行）")
     ap.add_argument("--timeout", type=float, default=600.0, help="单次任务最长执行秒数（默认 600）")
     ap.add_argument("--keep-alive", action="store_true", help="ACP 服务退出时保留后台豆包工作实例")
-    args = ap.parse_args(argv)
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        return 0 if code == 0 else 1
+    except DWTKError as e:
+        print(f"[dwtool-acp] 参数错误: {e}", file=sys.stderr, flush=True)
+        return 1
 
     # 日志写 stderr
     print(f"[dwtool-acp] 启动 ACP stdio 服务，账号={args.account or '(自动选择)'}，权限策略={args.permission}", file=sys.stderr, flush=True)

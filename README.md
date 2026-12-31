@@ -130,7 +130,7 @@ dwtool checkin --scene <campaignGroupCode>   # 如默认场景未命中可手动
 dwtool schedule install          # 安装“登录后等联网自动签到”（默认模式，普通权限即可，无需管理员）
 dwtool schedule status           # 查看触发方式、执行命令、运行库路径与任务状态
 dwtool schedule run              # 前台立即执行一次（先检查网络，再幂等签到，结果直接显示）
-dwtool schedule run --via-task   # 通过 Windows 任务计划后台触发一次已安装的任务
+dwtool schedule run --via-task   # 计划任务在册时后台触发一次；若为登录启动项 VBS 兜底模式则直接执行一次签到
 dwtool schedule remove           # 随时移除自动签到任务（账号凭据与数据不受影响）
 # 如果你更想要每天固定时间（例如 09:30）：
 dwtool schedule install --time 09:30
@@ -196,7 +196,7 @@ dwtool stop 主号
 | `--json` / `--stream` | `--json` 输出结构化 JSON；`--stream` 把回复文本实时写入 stdout（两者同时用时优先 JSON） |
 | `--close-after` | 本次执行完后自动关闭由本次拉起的后台豆包工作实例 |
 
-退出码：`0` 正常完成；`2` 任务超时或被取消；`1` 执行/业务/参数错误；`3` 网络不可达（自动签到等待网络超时）；`130` Ctrl+C 手动取消。（签到 `checkin`/`audit`、`usage` 查询在任一账号失败时同样返回 `1` 而非 `2`。）
+退出码：`0` 正常完成；`2` 任务超时或被取消（仅 `chat` 等任务执行场景）；`1` 执行/业务/参数错误（含直接 CLI 的未知参数、未知命令、参数类型错误与互斥参数冲突，统一返回 `1` 而非 `2`）；`3` 网络不可达（自动签到等待网络超时）；`130` Ctrl+C 手动取消。（签到 `checkin`/`audit`、`usage` 查询在任一账号失败时同样返回 `1` 而非 `2`。`--help` / `--version` 返回 `0`；带 `--json` 的调用遇到参数或本地配置损坏错误时，`stdout` 输出合法 JSON 错误对象 `{"ok": false, "error": "..."}`，成功时 `list --json` 等原有返回结构不变。`stop` 支持 `--json` 且任一账号优雅关闭未完成时返回 `1`；`acp` 参数错误只写 stderr 并返回 `1`，绝不污染协议 stdout。）
 
 ### 3.2 ACP 协议方式（Agent Client Protocol，适合 Zed / OpenCode / 支持 ACP 的客户端）
 
@@ -281,7 +281,7 @@ dwtool trash purge <回收站文件名> -y  # 彻底销毁归档（不可恢复�
 
 墓碑机制沿用 WorkBuddy Toolkit 的思路：被 `remove` 的账号 uid 会被记录，之后即便重新扫码检测到同一个 uid，也会拒绝自动入库，除非你显式加 `--allow-tombstone`。
 
-所有数据都在用户目录下（可通过环境变量 `DWTK_HOME` 改位置）：
+所有数据都在用户目录下（可通过环境变量 `DWTK_HOME` 改位置；`scheduled_entry.py` 会自动固化 `<HOME>` 路径，自定义 `DWTK_HOME` 下计划任务即使不继承该环境变量也能读写正确的 `Home`。注意 `.cmd` 启动器按系统 ANSI 代码页**严格编码**：若 `DWTK_HOME` 或 Python 安装路径包含系统代码页无法表示的字符，安装会直接报错而不以 `?` 替换，请改用代码页支持的字符或开启系统 UTF-8 区域设置）：
 
 ```text
 ~/.doubaowork-toolkit/
@@ -362,6 +362,15 @@ python -m unittest discover -s tests -v
 
 > **特殊字符安全提示（Windows `.cmd` `%*` 限制）**：批处理启动器用 `%*` 透传参数时，`cmd.exe` 会把 `&`、`|`、`^`、`%`、未配对的双引号或换行当作批处理语法解释。凡 prompt 或 JSON 中包含这些字符或复杂多行内容，请务必走标准输入（`dw-chat - --json` 或 `dw-tools call <工具> --args -`，或用 `--args-file`），或不经 `.cmd` 而直接运行 `python -m dwtk.cli ...`（环境变量 `PYTHONPATH` 设为 `<HOME>\lib`，参数用列表传递）——`cmd.exe` 层无法靠 `%*` 转义完全消除该风险，stdin / 直调 Python 才是按字面值传递的确定安全通道。`tools call` 不支持内嵌调用交互式 `login`、`tool` 控制台和长驻 `acp` 服务。
 
+`tools call` 的工具名支持**规范名、别名及对应的 `dw-*` 垫片名**（如 `chat`/`ask`/`dw-chat` 均等价；`dwtool`/`dwtk`/`dw` 是多路复用器不对应单一子命令）；参数 Schema 中以 `mutex_with` 字段披露互斥参数，`remove` 的 `--list-trash` / `--restore` / `--purge` / `--empty-trash` 四者互斥（同时指定在参数转换预校验阶段即报错返回 `1`）。预校验不会把 `--help` 帮助文本泄漏到 `stdout`；以 `-` 开头的位置参数（如 `prompt="--help"`）也能按原字面量传递。
+
 也可以 `pip install -e .` 或 `python install.py --add-path`，让 Python `scripts` 或用户 PATH 直接暴露 `dw-*` 命令（`pyproject.toml` 中全部 26 个 script 均指向 `dwtk.cli:main`，由 `catalog.resolve_shim_argv` 自动按启动器文件名分发子命令）。
 
 > **v0.3.1 修复说明**：本版本针对对抗式 Code Review 报告完成了完整修复与回归加固，包括：`tools call` 完整支持带子命令的工具（`bridge`/`trash`/`workspace`/`schedule`）及参数预校验；manifest 的 `callable_via_tools_call` 与实际执行闸门统一（禁止经 `tools call` 拉起交互扫码登录）；多账号会话严格隔离（禁止跨账号续接同一 `session_id` 或在 ACP 跨账号加载会话）；`cleanup` 遇到 Junction/符号链接只解除链接本身绝不删目标目录，且失败项不再计入已删除数；回收站恢复路径白名单校验；实例停止与强杀改为精确 `--user-data-dir` 匹配并排除自身进程链、防 PID 复用误杀主客户端；计划任务权限被拒时自动降级登录启动文件夹 VBS 兜底（恢复后自动互斥清理），`schedule remove` 幂等；退出码与文档/Schema 漂移全面校准。
+
+> **v0.3.2 修复说明**：在 v0.3.1 独立二轮审查基础上完成全部 22 项新发现及 5 项旧发现残余修复（新增 `tests/test_review_v032_regressions.py` 23 个回归测试，全量 71 项测试全绿，审查负责人 9 个原复现脚本副本复跑通过）。重点变化：
+> - **会话归属统一谓词**：`vault.session_belongs_to_account` 成为 Bridge 与 ACP 唯一归属判定（空 `account` 归属一律拒绝续接/加载、归属字段不可变、优先按 `uid` 否则按归一化别名比较）。ACP 未指定 `--account` 时按默认主号/唯一/最早账号绑定服务（不再因 `default_account=None` 放行跨号加载）；`session/new` 的 `_meta.account` 仅允许与绑定账号一致，不一致当场返回 `-32602` 且不产生不可用 `sessionId`。
+> - **超时真取消与停止退出码**：`chat` 超时分支与手动取消一样调用页面停止按钮，并在 `--json` 结果中返回 `cancel_confirmed`；`stop` 优雅关闭失败返回退出码 `1`（新增 `--json`）。
+> - **回收站与链接安全**：`purge`/`restore` 共用前置校验——强制 `archived_to` 是 `.trash-data` 的词法直接子目录（排除根本身/父目录/深层路径）、拒绝 Junction/符号链接归档，`purge` 彻底删干净归档才删 JSON 记录（失败保留记录防孤儿化）；`restore` 预检在线账号的 `uid` 与大小写变体别名冲突；`resolve_alias` 遇到多条同 uid 或大小写变体冲突时报明确歧义错误；`cleanup` 嵌套链接剥离改为自顶向下剪枝（绝不下钻链接目标）并兜底 `DWTKError`。
+> - **计划任务加固**：`schedule status --json` 正确解码 `/XML` 的 UTF-16 输出并在解析失败时给出 `xml_parse_error`；`schedule remove` 区分“任务不存在”（幂等返回 `0`）与权限/查询失败（报错返回 `1`）；VBS 兜底模式 `schedule run --via-task` 自动回退本地直接执行签到并返回其实际退出码；`lib/dwtk` 同步改为镜像清理旧 `.py` 与 `__pycache__`；`scheduled_entry.py` 固化自定义 Home。
+> - **工作区、CLI 与编码细节**：`workspace apply` 在创建 Junction 前先落盘含备份路径的元数据并持有 `workspace` 文件锁，建链失败立即原位恢复（即使自动恢复失败也可经 `workspace rollback` 找回）；`read_json` 损坏文件包装为 `DWTKError`；`extract_switch` 无引号路径正确识别 `-no-first-run`/`-m` 等单横线开关与裸 `--` 边界；启动器 `.cmd` 编码严格拒绝有损 `?` 替换。

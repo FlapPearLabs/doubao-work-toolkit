@@ -51,7 +51,8 @@ class TestDPAPI(ToolkitTestBase):
         self.assertEqual(dpapi.unprotect_bytes(enc), secret)
 
         f = self.tmp / "vault" / "test.dpapi"
-        dpapi.write_encrypted_file(f, secret)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(dpapi.protect_bytes(secret))
         self.assertNotIn(b"123456789", f.read_bytes())
         self.assertEqual(dpapi.unprotect_bytes(f.read_bytes()), secret)
 

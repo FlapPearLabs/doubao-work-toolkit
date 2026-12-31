@@ -229,10 +229,17 @@ def is_tools_callable(spec: dict) -> bool:
 
 
 def canonical_name(name: str) -> str:
+    q = str(name or "")
     for spec in COMMAND_SPECS:
-        if spec["name"] == name or name in (spec.get("aliases") or []):
+        if spec["name"] == q or q in (spec.get("aliases") or []):
             return spec["name"]
-    return name
+    # 支持按快捷垫片名（如 dw-chat / DW-STATUS）反查对应规范命令名（P-110）
+    low = q.lower()
+    for spec in COMMAND_SPECS:
+        pool = [spec["name"]] + list(spec.get("aliases") or []) + list(spec.get("shims") or [])
+        if low in [str(x).lower() for x in pool]:
+            return spec["name"]
+    return q
 
 
 def find_spec(name: str) -> dict:

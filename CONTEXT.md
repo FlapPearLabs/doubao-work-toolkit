@@ -185,4 +185,38 @@
 - **回归测试文件**：`tests/test_review_regressions.py` 22 个测试覆盖上述全部根因与边界（所有测试隔离 `DWTK_HOME` 与 `APPDATA`）；文档一致性断言（`pyproject` script 数 vs README、`llms.txt` 命令名与参数）直接写入测试，防止后续改代码不同步文档。
 - **经核实不采纳/部分采纳的审查项**：`dpapi.unprotect_bytes` 被 `doctor` 使用保留；仅删除纯测试引用的 `read_encrypted_file` 与生产未用的 `schedule.build_task_tr`（对应测试改为直接测 `install_task` 产出的真实命令参数）；`cmd_acp` 含 `--print-config` JSON 配置生成逻辑并非纯转发，保留该 handler 包装；账号/权限/超时等显式 kwargs 边界清晰，不为了消 Data Clumps 而引入隐式 context 对象。Windows `.cmd` `%*` 的元字符风险属批处理解释器固有限制，提供 stdin / `--args-file` / 直调 `python -m dwtk.cli` 的安全通道并在文档显著位置警示。
 
+## 11. v0.3.2 第二轮独立审查修复与根因复盘（diagnosing-bugs 闭环）
+
+### 11.1 范围与方法
+- 对象：对 `7a0640c`（v0.3.1）fresh clone 独立 Code Review 报告中的 **22 项新发现**（6 Medium：`S-101`、`S-102`、`P-101`、`P-102`、`P-103`、`P-104`；16 Low：`S-103`~`S-108`、`D-101`、`J-101`~`J-103`、`P-105`~`P-110`）与 5 项旧发现的部分修复残余（`S-03/P-05 → S-101`、`P-03 → P-103`、`J-03 → J-102`）。
+- 方法：先写 `tests/test_review_v032_regressions.py`（23 个测试方法，修复前跑出 22 红 1 对照通过、38 处断言/异常红灯），按 H1–H5 根因假设分模块分批实施并逐批验证预测，再全量跑 71 项测试（48 旧 + 23 新，全部通过），最后复跑审查负责人 9 个原始复现脚本的隔离副本（仅改被测路径与对预期拒绝加 `try/except`，修正 `owner_probe2.py` 自带的 `ACPServer(default_account=...)` 参数名笔误）确认症状全部消失。版本升至 `0.3.2`。
+
+### 11.2 根因假设 H1–H5（已证实）与防再发不变量
+1. **H1 回收站与链接剥离缺统一的“词法直接子项 + 非重解析点 + 成功后才删记录”前置不变量**（S-101/S-102/S-103/S-106）：
+   - `_strip_nested_reparse_points` 原用 `topdown=False` 且不裁剪 `dirs`——Windows Junction 的 `islink` 为 False，`os.walk` 会下钻进链接目标目录把外部目标内部的嵌套链接删掉；且 `remove_link_only` 抛的 `DWTKError` 不在 `except OSError` 内而逃逸中止清理。
+   - `purge_trash` 用 `is_inside` 只查“位于 `.trash-data` 内”，放行 `archived_to == .trash-data` 根目录、父目录等；`ignore_errors=True` 静默删不掉归档仍删 JSON 造成孤儿目录；`restore_from_trash` 对 Junction 目录的 `os.path.isdir` 为 True 会 `shutil.move` 移走链接真实目标留下悬空链接，且不查 `uid` 与大小写变体别名冲突。
+   - 防再发：统一 `_trash_archive_entry()` 前置校验（词法 `at_lex.parent == tdata_lex` 排除根本身/父级/深层、`is_reparse_point` 拒绝链接、`resolve` 父级复核、非普通目录拒绝）；`purge` 去掉 `ignore_errors=True` 并在删净归档后才删 JSON；`restore` 先查 `uid` 与 `k.lower()` 别名冲突再做任何移动；`cleanup` 改为 `topdown=True` 原地剪枝链接目录永不 `continue` 下钻，捕获 `(OSError, DWTKError)`，删除后复核 `not os.path.lexists` 才计入 `removed`。`resolve_alias` 多条同 uid 或大小写变体命中时报“存在多个匹配”而非误导性的“找不到”。
+2. **H2 CLI 与 `tools call` 双入口契约只收口了一半**（P-101/P-108/P-109/P-110/J-103/S-105）：
+   - 根因：`argparse` 原生 `error()` 抛 `SystemExit(2)` 且 `parse_args` 位于 `main` 的 `try` 之外；`read_json` 让 `JSONDecodeError` 裸抛；`stop` 忽略 `graceful_stop_instance` 返回值；`tool_args_to_argv` 未重定向 `stdout` 且把以 `-` 开头位置参数放在选项前；manifest 未披露互斥；`canonical_name` 不认 `shims`。
+   - 防再发：`paths.CLIArgumentParser` 重写 `error()` 抛 `DWTKError`（根与子 parser 统一继承，`acp.main` 同样使用且只写 stderr 保护协议 stdout）；`cli.main` 把 `parse_args` 纳入 `try`，`SystemExit` 归一为 `0`（`--help/--version`）或 `1`，`DWTKError` 返回 `1` 并在 `--json` 模式下向 stdout 输出 `{"ok": false, "error": ...}`；预校验 `stdout`/`stderr` 双重重定向，位置参数含 `-` 开头项时生成 `opt + ["--"] + pos`、选项值含前导 `-` 时用 `--opt=value`；`remove` 四动作放入 `add_mutually_exclusive_group()` 并在 manifest `mutex_with` 中披露；`canonical_name` 支持 `shims` 反查（大小写不敏感）。
+3. **H3 会话归属缺唯一共享谓词，ACP 默认账号与 `_meta.account` 语义未闭环**（J-101/P-103，P-102 同批）：
+   - 根因：Bridge 只判 `rec_account and rec_account != alias`（空串放行并随后覆盖成当前账号），ACP 另写一套 `if not self.default_account or not rec_account: return True`（`default_account=None` 恒真）且未走 `uid` 归一，`session/new` 直接用 `_meta.account` 建 bridge 而 `session/load` 与 `handle_prompt` 又拿服务端账号拦它，形成“建得出来但跑不了”的半接通 session。
+   - 防再发：`vault.session_belongs_to_account(rec, target_account, target_uid)` 作为唯一归属判定（空归属拒绝、双方 uid 优先严格比较、否则 `canonical_account_identity` 经 `resolve_alias` 归一）；Bridge 在打开会话与加锁前调用且持久化不改写非空 `account`/`uid`；ACP 以 `_resolved_server_account()`（`--account` 或 `select_profile(None)` 默认账号）为唯一服务账号，`session/new` 的 `_meta.account` 与绑定账号不一致当场 `-32602` 拒绝且不写入 `self.sessions`，落库记录带 `account`（和已知 `uid`）。`bridge` 超时分支补调 `_try_cancel_task()` 并返回 `cancel_confirmed`，超时/取消时尽力终止页面内仍在跑的原生任务。
+4. **H4 外部接口解析与状态判定的边界假设错误**（S-104/S-107/S-108）：
+   - `extract_switch` 无引号路径终止正则只认 `\s+--`（漏 `-no-first-run`、`-m`、裸 `--`）→ 改为 `\s+-\S+`（兼顾无后续开关时 `$` 行尾）。
+   - `schtasks /Query /XML` 输出 UTF-16 而代码按 `utf-8` 解码 → 新增 `_decode_task_bytes` 按 UTF-16LE/BE BOM、UTF-8 BOM、无 BOM UTF-16 NUL 比例自适应解码，`_parse_task_xml` 返回 `xml_parse_error` 字段。
+   - `remove_task` 把所有 `/Query` 非零退出都当 `task_absent` → 仅明确命中 `not found`/`cannot find`/`找不到` 等特征时幂等返回 `task_absent=True`；其他错误回退 PowerShell 注销，注销仍失败则抛 `DWTKError`。
+5. **H5 破坏性变更“先执行后落账”与安装上下文/运行模式脱节**（P-104/P-105/P-106/P-107/D-101/J-102）：
+   - `workspace.apply_for_profile` 原先在 `create_junction` 成功后才 `_save_meta`，`mklink` 失败时原 `skills` 已移走但元数据无绑定记录导致 `rollback` 找不到 → 改为持有 `file_lock("workspace")`，先写含 `backups` 的元数据再建链，`except` 内立即原位恢复，若自动恢复也失败则保留 `backups` 台账供 `rollback_profile` 找回。
+   - `scheduled_entry.py` 固化 `<HOME>`（按 `Path(__file__).resolve().parent.parent` 推导 Home 并写入 `DWTK_HOME`），镜像同步 `_mirror_sync_package` 先删源端已删除的旧 `.py`/子目录与 `__pycache__` 再复制；`run_scheduled_task_now` 在 VBS 兜底模式回退本地 `run_interactive()` 并返回实际 `exit_code`（`cli` 透传）；`install._encode_launcher_bytes` 严格编码（`errors="strict"`）不用 `?` 替换；删除 `dpapi.write_encrypted_file`（测试改为直接写 `dpapi.protect_bytes` 密文文件，测同一真实磁盘加密格式）；`checkin` 对 `ensure_page_target` 返回空 target 做显式 `DWTKError` 拦截。
+
+### 11.3 经独立判断对审查报告/观察项的取舍说明（非盲从）
+- **修正 S-102 报告建议片段笔误**：报告代码片段写的 `at_p.parent != trash_data_root` 若直接照抄会拒绝合法的直接子项（语义相反/不一致），正确不变量是“词法直接子项且不等于根本身”，本实现用 `at_lex == tdata_lex or at_lex.parent != tdata_lex` 与 `at_lex.resolve().parent != tdata_root` 双重保证，覆盖根本身、父目录、深层子目录与外部路径。
+- **拒绝观察 3“手动签到共用 `scheduled_checkin` 锁”**：`schedule.run_scheduled_main` 已持有 `scheduled_checkin` 锁并调用 `cli.main(["checkin"])`，若 `cli.main` 再获取同名锁会因 Windows `msvcrt.locking` 跨文件描述符不可重入而**自死锁**（等满超时后误报跳过）。手动签到维持 `checkin` 内已有保护（运行检测与接口幂等），不加该重入锁。
+- **不改观察 1 `resolve_shim_argv` 单词 `chat` 碰撞**：现有测试 `test_cli_alignment.py` 明确断言 `resolve_shim_argv("dw-chat.cmd", ["chat", ...]) == ["chat", ...]`，这是 `dw-chat chat ...` 幂等去重契约，保留。
+- **观察 4（ACP cwd/超时）与观察 5（记录加 uid）**：不动 ACP 架构大改；但记录侧已补 `uid` 并在 `session_belongs_to_account` 支持 `target_uid` 优先比较，持久化记录不覆盖已有 `uid`。
+- **声明保留项维持原取舍**：`J-06` 的 `acp --print-config`（封装客户端 JSON 生成）、`S-07` `.cmd %*` 元字符风险（已提供 stdin/`--args-file`/直调 Python 并文档警示）、`J-05` Data Clumps（显式参数优于隐式大对象）保持原状并在文档说明。
+- `catalog.find_spec("dwtool")` 抛 `KeyError` 属预期设计：`dwtool`/`dwtk`/`dw` 是多路复用器，对应多个子命令，不能映射到单一工具。
+
+
 

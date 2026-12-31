@@ -61,6 +61,17 @@ def remove_user_path(bin_dir: Path) -> bool:
     return True
 
 
+def _encode_launcher_bytes(content: str, codec: str = "mbcs") -> bytes:
+    """严格编码 .cmd 启动器：遇到系统代码页无法无损表示的字符直接报错，绝不用 '?' 静默替换生成损坏脚本（D-101）。"""
+    try:
+        return content.encode(codec, errors="strict")
+    except UnicodeEncodeError as e:
+        raise RuntimeError(
+            f"启动器路径包含当前系统代码页（{codec}）无法表示的字符，已拒绝以 '?' 有损替换：{e}。"
+            "请改用代码页可表示的安装路径，或先将系统区域设置切换为 UTF-8。"
+        ) from e
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="安装 Doubao Work Toolkit 启动器与自包含运行库")
     ap.add_argument("--no-input", action="store_true", help="非交互模式（不询问可选项，只装显式传参开启的功能；兼容 AI Agent 安装惯例）")
@@ -87,7 +98,7 @@ def main(argv=None):
             f'set "PYTHONPATH={lib_dir};%PYTHONPATH%"\r\n'
             + (f'"{py}" -m dwtk.cli {" ".join(pre_argv)} %*\r\n' if pre_argv else f'"{py}" -m dwtk.cli %*\r\n')
         )
-        (bin_dir / f"{name}.cmd").write_bytes(content.encode("mbcs", "replace"))
+        (bin_dir / f"{name}.cmd").write_bytes(_encode_launcher_bytes(content))
 
     # 为外部 ACP 客户端生成不依赖 .cmd 直接启动的配置（部分 ACP 客户端不经 shell 启动子进程）
     acp_json = {

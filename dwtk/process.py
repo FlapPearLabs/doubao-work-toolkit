@@ -125,7 +125,9 @@ def extract_switch(cmdline: str, key: str) -> Optional[str]:
     if m3:
         return m3.group(1).strip()
     if key.lower() == "user-data-dir":
-        m_ud = re.search(r'--' + esc + r'=([^\n]+?)(?:\s+--[^\s"]+|$)', cmdline or "", re.IGNORECASE)
+        # 未加引号的路径在空格处可能被 Windows 命令行解析吞并后续非双横线开关（-no-first-run、-m、裸 --），
+        # 因此终止边界必须同时识别单横线参数、双横线参数与裸 "--" 分隔符。
+        m_ud = re.search(r'--' + esc + r'=([^\n]+?)(?:\s+-\S+|$)', cmdline or "", re.IGNORECASE)
         if m_ud:
             return m_ud.group(1).strip().strip('"').strip() or None
     m4 = re.search(r'--' + esc + r'=([^\s"]+)', cmdline or "")

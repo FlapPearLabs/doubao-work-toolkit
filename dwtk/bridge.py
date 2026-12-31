@@ -362,20 +362,22 @@ class BridgeClient:
         except Exception:
             return ""
 
-    def _try_cancel_task(self) -> None:
+    def _try_cancel_task(self) -> bool:
         try:
-            self._eval(
-                r"""
+            return bool(
+                self._eval(
+                    r"""
 (() => {
   const b = Array.from(document.querySelectorAll('button')).find(x => /停止|取消任务/.test((x.innerText||'').trim()) && (x.innerText||'').trim().length <= 8);
   if (b) { b.click(); return true; }
   return false;
 })()
 """,
-                timeout=5,
+                    timeout=5,
+                )
             )
         except Exception:
-            pass
+            return False
 
     # ---------- 对外主接口 ----------
 
@@ -397,15 +399,17 @@ class BridgeClient:
             raise BridgeError("任务内容不能为空")
 
         alias, _prof = self.resolve_account()
+        prof_uid = str((_prof or {}).get("uid") or "").strip() if isinstance(_prof, dict) else ""
         rec = None
         if session_id:
             rec = get_session_record(session_id)
             if rec is not None:
-                rec_account = rec.get("account")
-                if rec_account and rec_account != alias:
+                # 统一委托 vault.session_belongs_to_account：空归属拒绝、优先 uid/规范别名，绝不改写原归属
+                ok_own, own_reason = vault.session_belongs_to_account(rec, alias, target_uid=prof_uid or None)
+                if not ok_own:
                     raise BridgeError(
-                        f"会话 '{session_id}' 属于账号 '{rec_account}'，不能在当前账号 '{alias}' 下续接（多账号会话隔离）。"
-                        f"请为账号 '{alias}' 换用新的 --session 名称，或改用 --account {rec_account} 继续该会话。"
+                        f"会话 '{session_id}' 归属校验失败：{own_reason}。不能在当前账号 '{alias}' 下续接"
+                        f"（多账号会话隔离），或改用归属账号继续该会话。"
                     )
                 if not conversation_id:
                     conversation_id = rec.get("conversation_id") or None
@@ -459,19 +463,38 @@ class BridgeClient:
             steps_seen = []
             stop_reason = "end_turn"
             timed_out = False
+            cancel_confirmed = None
             next_poll = time.monotonic() + 2.0
             next_hb = time.monotonic() + 20.0
 
             while True:
                 now = time.monotonic()
                 if cancel_event is not None and cancel_event.is_set():
-                    self._try_cancel_task()
                     stop_reason = "cancelled"
+                    try:
+                        cancel_confirmed = bool(self._try_cancel_task())
+                    except Exception:
+                        cancel_confirmed = False
+                    if cancel_confirmed:
+                        # 给页面停止动作一点生效时间，但不无限阻塞返回
+                        time.sleep(min(0.8, max(0.1, float(timeout_s or 0))))
                     break
 
                 if now >= t_start + timeout_s:
                     timed_out = True
                     stop_reason = "cancelled"
+                    # 超时也必须真正尝试终止页面里仍在执行的原生任务，避免返回后后台继续执行未授权命令
+                    try:
+                        cancel_confirmed = bool(self._try_cancel_task())
+                    except Exception:
+                        cancel_confirmed = False
+                    if cancel_confirmed:
+                        time.sleep(min(0.8, max(0.1, float(timeout_s or 0))))
+                    elif on_status:
+                        try:
+                            on_status("任务超时且页面停止按钮未确认点击，请留意该账号后台任务是否仍在运行")
+                        except Exception:
+                            pass
                     break
 
                 if now < next_poll:
@@ -549,7 +572,9 @@ class BridgeClient:
                     "title": "",
                     "cwd": None,
                 }
-                base_rec["account"] = alias
+                base_rec["account"] = str(base_rec.get("account") or "").strip() or alias
+                if prof_uid and not str(base_rec.get("uid") or "").strip():
+                    base_rec["uid"] = prof_uid
                 base_rec["conversation_id"] = conv_id or base_rec.get("conversation_id")
                 if cwd:
                     base_rec["cwd"] = cwd
@@ -590,6 +615,7 @@ class BridgeClient:
                 "duration_seconds": duration_s,
                 "stop_reason": stop_reason,
                 "timed_out": timed_out,
+                "cancel_confirmed": cancel_confirmed,
             }
 
     def close(self, stop_instance: bool = False) -> None:

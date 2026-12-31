@@ -10,7 +10,7 @@ import shutil
 import time
 from pathlib import Path
 
-from .paths import home_dir, is_inside
+from .paths import DWTKError, home_dir, is_inside
 from .workspace import is_junction, remove_link_only
 
 
@@ -43,12 +43,14 @@ def _dir_size_bytes(p: Path, max_entries: int = 20000) -> int:
 
 
 def _strip_nested_reparse_points(root_dir: Path) -> None:
-    """在删除普通目录前，先自底向上剥离其内部所有嵌套的链接/Junction（只删链接本身）。
+    """在删除普通目录前，先剥离其内部所有嵌套的链接/Junction（只删链接本身，绝不下钻目标）。
 
-    防止普通子目录内部藏有指向其他目录的 Junction 时，rmtree 遍历误伤链接目标内容。
+    注意：Windows 下 Junction 的 os.path.islink() 为 False 而 is_junction() 为 True，
+    os.walk(followlinks=False) 不会阻止下钻 Junction；因此必须自顶向下原地裁剪 dirs。
     """
     try:
-        for root, dirs, files in os.walk(str(root_dir), topdown=False, followlinks=False):
+        for root, dirs, files in os.walk(str(root_dir), topdown=True, followlinks=False):
+            kept_dirs = []
             for d in dirs:
                 dp = Path(root) / d
                 if _is_link_or_junction(dp):
@@ -56,17 +58,21 @@ def _strip_nested_reparse_points(root_dir: Path) -> None:
                         if is_junction(dp):
                             remove_link_only(dp)
                         else:
-                            dp.unlink()
-                    except OSError:
+                            dp.unlink(missing_ok=True)
+                    except (OSError, DWTKError):
                         pass
+                    # 无论链接是否成功解除都不下钻，防止越界删目标目录内部内容
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
             for f in files:
                 fp = Path(root) / f
                 if _is_link_or_junction(fp):
                     try:
-                        fp.unlink()
-                    except OSError:
+                        fp.unlink(missing_ok=True)
+                    except (OSError, DWTKError):
                         pass
-    except OSError:
+    except (OSError, DWTKError):
         pass
 
 
@@ -150,7 +156,7 @@ def cleanup_toolkit_home(dry_run: bool = False, days: float = 7.0, max_age_hours
     logs_dir = home / "logs"
     for p in (tmp_dir, logs_dir):
         if os.path.lexists(str(p)) and _is_link_or_junction(p):
-            raise RuntimeError(f"拒绝清理：目标目录本身是链接/联接，可能导致越界: {p}")
+            raise DWTKError(f"拒绝清理：目标目录本身是链接/联接，可能导致越界: {p}")
 
     now = time.time()
     removed = []
@@ -178,8 +184,10 @@ def cleanup_toolkit_home(dry_run: bool = False, days: float = 7.0, max_age_hours
                     remove_link_only(target_abs)
                 else:
                     target_abs.unlink()
+                if os.path.lexists(str(target_abs)):
+                    raise OSError("链接解除后路径仍然存在")
                 removed.append({"path": rel_str, "reason": reason + "（仅解除链接，目标未动）", "bytes": 0})
-            except OSError as e:
+            except (OSError, DWTKError) as e:
                 skipped.append({"path": str(target_abs), "reason": f"解除链接失败: {e}"})
             return
 
@@ -204,7 +212,9 @@ def cleanup_toolkit_home(dry_run: bool = False, days: float = 7.0, max_age_hours
                 shutil.rmtree(str(target_abs), ignore_errors=False)
             else:
                 target_abs.unlink(missing_ok=True)
-        except OSError as e:
+            if os.path.lexists(str(target_abs)):
+                raise OSError("删除后路径仍然存在（可能有占用或残留文件）")
+        except (OSError, DWTKError) as e:
             skipped.append({"path": str(target_abs), "reason": f"删除失败（可能正被占用）: {e}"})
             return
 

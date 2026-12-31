@@ -21,17 +21,17 @@
    - `--cwd <dir>` 为新任务指定工作目录提示；`--permission allow|deny|manual` 控制原生界面权限弹窗点击策略（默认 `allow` 仅点“允许本次”，不勾“始终允许”）。
    - stdout 只输出最终结果或 JSON，进度与摘要写 stderr；退出码 `0` 正常、`2` 超时/被取消、`1` 错误。
       - 提示词传 `-`（或不传位置参数）可从 stdin 管道读取：`echo 查询C盘剩余空间 | dwtool chat - --json`。
-   - 通用退出码约定：`0` 成功、`1` 业务/参数/查询失败或运行错误、`2` 任务超时或被取消（仅 `chat`/任务执行类）、`3` 网络不可达（`schedule`/`checkin` 网络等待超时）、`130` Ctrl+C 手动中断。
+   - 通用退出码约定：`0` 成功、`1` 业务/参数/查询失败或运行错误（直接 CLI 的参数解析错误与互斥冲突同样返回 `1`；`stop` 优雅关闭失败返回 `1`）、`2` 任务超时或被取消（仅 `chat`/任务执行类）、`3` 网络不可达（`schedule`/`checkin` 网络等待超时）、`130` Ctrl+C 手动中断；`--help`/`--version` 返回 `0`。带 `--json` 的命令遇参数或配置损坏错误时 `stdout` 输出 `{"ok": false, "error": "..."}`（正常成功的 `list --json` 等仍输出原结构）。
 2. 工具发现 + 统一工具调用（类似 MCP/Tool Schema 的 CLI 形态）：
    - 获取全部工具参数 Schema：`dwtool tools --json`（或 `dw-tools --json`）
-   - 统一调用工具：`dwtool tools call <工具名> --args '<JSON>'`
+   - 统一调用工具：`dwtool tools call <工具名> --args '<JSON>'`（工具名支持规范名、别名和对应的 `dw-*` 垫片名如 `dw-chat`/`dw-list`；`dwtool`/`dwtk`/`dw` 多路复用器除外。`remove` 的 `--list-trash`/`--restore`/`--purge`/`--empty-trash` 互斥，Schema 中以 `mutex_with` 披露；以 `-` 开头的位置参数由转换器自动安全处理，预校验不污染 stdout）
    - 带子命令的工具（`trash`、`workspace`、`schedule`、`bridge`）需传 `"subcommand"` 键，例如 `{"subcommand":"status","json":true}` 传给 `bridge` 会执行 `bridge status --json`（完整子命令参数在 Schema 的 `subcommands_detail` 中列出）。
    - 不支持内嵌调用 `login`（交互扫码）、`tool`（交互控制台）、`acp`（长驻服务）、`tools`（嵌套自调用），请在终端独立运行。
    - Windows 下含双引号或 `&`、`|`、`%`、`^`、换行等特殊字符的 JSON/prompt 经 `.cmd` `%*` 转发可能被 cmd.exe 截断或解释执行，务必走标准输入：`{"text":"查询时间","json":true}` 通过 stdin 传给 `dw-tools call chat --args -`（也支持 `--args-file <path>`），或直接运行 `python -m dwtk.cli`（设 `PYTHONPATH=<HOME>\lib`）并传参数列表。
    - 原生技能查询：`dw-tools --skills`（等价于 `dwtool skills`）。
 3. 标准 ACP（Agent Client Protocol）stdio 服务：
    - 生成客户端配置：`dwtool acp --print-config`（命令为 `python -m dwtk.cli acp`，环境变量 `PYTHONPATH=<HOME>\lib`）
-   - 启动服务：`dw-acp --account 主号`（支持 `initialize`、`session/new`、`session/prompt`、`session/cancel`、流式 `session/update`）
+   - 启动服务：`dw-acp --account 主号`（支持 `initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`、流式 `session/update`）。一个 ACP 服务绑定一个账号：未指定 `--account` 时绑定默认主号/唯一/最早账号；`session/new` 的 `_meta.account` 仅允许与该绑定账号一致，不一致返回 `-32602`；空 `account` 归属的会话记录拒绝加载/续接。ACP 参数错误只写 `stderr` 并返回 `1`，绝不污染协议 `stdout`。
 
 ## 命令速查（dw-<子命令> 与 dwtool <子命令> 等价）
 
@@ -47,8 +47,8 @@
 | 账号 | `list`（别名 `ls`） | `dw-list` | 列出已入库账号与状态 |
 | 账号 | `status` | `dw-status` | 账号与运行实例详情（`--json` 含 `trash_count`） |
 | 账号 | `switch`（别名 `open`） | `dw-switch` | 切换/打开指定别名；省略别名在 TTY 下出菜单 |
-| 账号 | `stop` | `dw-stop` | 只关闭 Toolkit Profile 实例（`--force` 强杀仍限定该 Profile） |
-| 账号 | `remove`（别名 `rm`） | `dw-remove` | 移入回收站；`--list-trash` / `--restore <名>` / `--purge <名>` / `--empty-trash` |
+| 账号 | `stop` | `dw-stop` | 只关闭 Toolkit Profile 实例（`--force` 强杀仍限定该 Profile；`--json` 输出结果；优雅关闭未完成返回退出码 `1`） |
+| 账号 | `remove`（别名 `rm`） | `dw-remove` | 移入回收站；`--list-trash` / `--restore <名>` / `--purge <名>` / `--empty-trash` 四者互斥 |
 | 账号 | `trash` | `dw-trash` | 回收站管理：`list` / `restore <文件名>` / `purge <文件名> -y` |
 | 账号 | `audit` | `dw-audit` | 只查询各账号签到/额度状态、不执行签到（可带别名只查一个号，`--json`） |
 | 自动化 | `checkin` | `dw-checkin` | 对所有或指定账号执行每日签到（后端幂等） |

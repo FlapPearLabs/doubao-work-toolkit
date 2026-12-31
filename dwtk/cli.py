@@ -14,7 +14,7 @@ import sys
 import unicodedata
 
 from . import VERSION, catalog, cdp, process, schedule
-from .paths import DWTKError, ensure_home, mask_uid, read_json
+from .paths import CLIArgumentParser, DWTKError, ensure_home, mask_uid, read_json
 from .vault import load_profiles, list_trash, remove_to_trash, resolve_alias, restore_from_trash, purge_trash
 
 
@@ -39,7 +39,25 @@ def _subparsers_action(parser):
     return next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
 
 
-def _action_param_schema(act: argparse.Action) -> dict:
+def _mutex_map(parser) -> dict:
+    """从 argparse 互斥组构建 action -> 同组其他选项 flag 列表 的映射（J-103，供 manifest 如实披露）。"""
+    out = {}
+    for grp in parser._mutually_exclusive_groups:
+        acts = list(grp._group_actions)
+        for a in acts:
+            others = []
+            for o in acts:
+                if o is a:
+                    continue
+                others.extend(o.option_strings or [o.dest])
+            cur = out.setdefault(id(a), [])
+            for flag in others:
+                if flag not in cur:
+                    cur.append(flag)
+    return out
+
+
+def _action_param_schema(act: argparse.Action, mutex_with=None) -> dict:
     if isinstance(act, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
         ptype = "boolean"
     elif act.type is int:
@@ -61,6 +79,7 @@ def _action_param_schema(act: argparse.Action) -> dict:
         "default": default,
         "choices": list(act.choices) if act.choices else None,
         "help": act.help or "",
+        "mutex_with": list(mutex_with or []),
     }
 
 
@@ -71,6 +90,7 @@ def _build_tools_manifest() -> list:
     manifest = []
     for spec in catalog.COMMAND_SPECS:
         subp = sub_action.choices[spec["name"]]
+        top_mutex = _mutex_map(subp)
         params = []
         subcommands = []
         subcommands_detail = []
@@ -88,12 +108,13 @@ def _build_tools_manifest() -> list:
                         continue
                     seen_canon.add(canon_sname)
                     subcommands.append(canon_sname)
+                    child_mutex = _mutex_map(child)
                     subcommands_detail.append(
                         {
                             "name": canon_sname,
                             "help": child.description or "",
                             "parameters": [
-                                _action_param_schema(ca)
+                                _action_param_schema(ca, child_mutex.get(id(ca)))
                                 for ca in child._actions
                                 if not isinstance(ca, (argparse._HelpAction, argparse._SubParsersAction))
                             ],
@@ -101,7 +122,7 @@ def _build_tools_manifest() -> list:
                     )
                 subcommands.sort()
                 continue
-            params.append(_action_param_schema(act))
+            params.append(_action_param_schema(act, top_mutex.get(id(act))))
         item = {
             "name": spec["name"],
             "shim": spec["shims"][0],
@@ -175,11 +196,17 @@ def _scope_to_tokens(p: argparse.ArgumentParser, remaining: dict) -> list:
             if not _as_bool(val):
                 opt_args.append(opt)
         elif val is not None:
-            if isinstance(val, list):
-                for item in val:
-                    opt_args.extend([opt, str(item)])
-            else:
-                opt_args.extend([opt, str(val)])
+            items = val if isinstance(val, list) else [val]
+            for item in items:
+                sval = str(item)
+                # 选项值若以 '-' 开头（如 --xxx 或 -m），用 --opt=value 连接防止被 argparse 误判为新选项
+                if sval.startswith("-") and len(sval) > 1 and not sval.isdigit():
+                    opt_args.append(f"{opt}={sval}")
+                else:
+                    opt_args.extend([opt, sval])
+    # 位置参数若以 '-' 开头，需先给选项、再用 '--' 结束选项解析并放位置参数，避免被当作选项或触发 --help（P-109）
+    if any(len(t) > 1 and t.startswith("-") for t in pos_args):
+        return opt_args + ["--"] + pos_args
     return pos_args + opt_args
 
 
@@ -229,11 +256,19 @@ def tool_args_to_argv(tool_name: str, arg_dict: dict) -> list:
 
     out = [cn] + top_tokens + child_tokens
     err_buf = io.StringIO()
+    help_guard_buf = io.StringIO()
     try:
-        with contextlib.redirect_stderr(err_buf):
+        # 同时重定向 stdout/stderr：预校验绝不把 usage / 帮助文本泄漏给调用方（P-109）
+        with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(help_guard_buf):
             parser.parse_args(list(out))
+    except DWTKError as e:
+        raise DWTKError(f"命令 '{cn}' 参数缺失或不合法：{e}") from None
     except SystemExit as e:
-        lines = [ln.strip() for ln in err_buf.getvalue().splitlines() if ln.strip()]
+        lines = [
+            ln.strip()
+            for ln in (err_buf.getvalue() + "\n" + help_guard_buf.getvalue()).splitlines()
+            if ln.strip()
+        ]
         detail = lines[-1] if lines else f"argparse 退出码 {e.code}"
         raise DWTKError(f"命令 '{cn}' 参数缺失或不合法：{detail}") from None
     return out
@@ -404,14 +439,24 @@ def cmd_stop(args) -> int:
         targets = [profiles[key]]
     else:
         raise DWTKError("请指定要停止的账号别名，或使用 --all（只停止 Toolkit 账号实例，不影响主客户端）")
+    results = []
+    all_ok = True
     for p in targets:
         inst = process.find_running_instance(p["user_data_dir"])
         if not inst:
-            print(f"  {p['alias']}: 未在运行")
+            results.append({"alias": p["alias"], "ok": True, "running": False, "message": "未在运行"})
+            if not getattr(args, "json", False):
+                print(f"  {p['alias']}: 未在运行")
             continue
-        ok = process.graceful_stop_instance(p["user_data_dir"], timeout=15, force_after=args.force)
-        print(f"  {p['alias']}: {'已关闭并刷盘' if ok else '优雅关闭未完成（可能存在未确认弹窗；未强杀，可加 --force）'}")
-    return 0
+        ok = bool(process.graceful_stop_instance(p["user_data_dir"], timeout=15, force_after=args.force))
+        all_ok = all_ok and ok
+        msg = "已关闭并刷盘" if ok else "优雅关闭未完成（可能存在未确认弹窗；未强杀，可加 --force）"
+        results.append({"alias": p["alias"], "ok": ok, "running": not ok, "message": msg})
+        if not getattr(args, "json", False):
+            print(f"  {p['alias']}: {msg}")
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": all_ok, "results": results}, ensure_ascii=False, indent=2))
+    return 0 if all_ok else 1
 
 
 def cmd_checkin(args) -> int:
@@ -562,6 +607,10 @@ def cmd_schedule(args) -> int:
     if args.schedule_cmd == "run":
         if args.via_task:
             r = schedule.run_scheduled_task_now()
+            if r.get("mode") == "inline_fallback":
+                print("当前自动签到处于登录启动项（VBS）兜底模式，Windows 计划任务未在册；已直接执行一次前台签到。")
+                print(f"日志文件: {r['log']}")
+                return int(r.get("exit_code", 0))
             print(f"已通过 Windows 任务计划触发 '{r['triggered']}'，在后台独立执行（不依赖本终端）。")
             print(f"稍后查看日志: Get-Content -Encoding UTF8 {r['log']} -Tail 20")
         else:
@@ -980,7 +1029,7 @@ def cmd_tools(args) -> int:
 # ---------- 参数解析器与入口 ----------
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="dwtool", description=f"豆包工作多账号 Toolkit v{VERSION}（旁路隔离 Profile，不改客户端本体）")
+    p = CLIArgumentParser(prog="dwtool", description=f"豆包工作多账号 Toolkit v{VERSION}（旁路隔离 Profile，不改客户端本体）")
     p.add_argument("--version", action="version", version=f"doubao-work-toolkit {VERSION}")
     sub = p.add_subparsers(dest="cmd")
 
@@ -1015,6 +1064,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("target", nargs="?", help="账号别名")
     s.add_argument("--all", action="store_true", help="关闭所有 Toolkit 账号实例（不影响主客户端）")
     s.add_argument("--force", action="store_true", help="超时后对 Toolkit 自有 Profile 进程兜底结束（可能有未保存弹窗丢失风险）")
+    s.add_argument("--json", action="store_true", help="以 JSON 输出每个账号关闭结果与总体 ok 状态；有账号未完成时退出码为 1")
 
     s = sub.add_parser("checkin", help="执行多账号签到（默认 headless 后台执行）")
     s.add_argument("target", nargs="?", help="只给某个账号签到（默认全部已保存账号）")
@@ -1033,10 +1083,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("target", nargs="?", help="账号别名")
     s.add_argument("-y", "--yes", action="store_true")
     s.add_argument("--force", action="store_true", help="跳过普通确认（移入回收站仍可恢复）")
-    s.add_argument("--list-trash", action="store_true", help="等价于 dwtool trash list（列出回收站）")
-    s.add_argument("--restore", default=None, metavar="NAME", help="恢复指定回收站文件名")
-    s.add_argument("--purge", default=None, metavar="NAME", help="彻底销毁指定回收站条目（需 -y）")
-    s.add_argument("--empty-trash", action="store_true", help="清空回收站（不可恢复，需 -y）")
+    mutex_rm = s.add_mutually_exclusive_group()
+    mutex_rm.add_argument("--list-trash", action="store_true", help="等价于 dwtool trash list（列出回收站；与恢复/销毁互斥）")
+    mutex_rm.add_argument("--restore", default=None, metavar="NAME", help="恢复指定回收站文件名（与 --purge 等互斥）")
+    mutex_rm.add_argument("--purge", default=None, metavar="NAME", help="彻底销毁指定回收站条目（需 -y；与其他动作互斥）")
+    mutex_rm.add_argument("--empty-trash", action="store_true", help="清空回收站（不可恢复，需 -y；与其他动作互斥）")
 
     s = sub.add_parser("trash", help="回收站管理：list / restore / purge")
     tsub = s.add_subparsers(dest="trash_cmd", required=True)
@@ -1066,8 +1117,8 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("remove", help="删除自动签到计划任务")
     sp_st = ssub.add_parser("status", help="查看计划任务触发方式、执行命令与状态")
     sp_st.add_argument("--json", action="store_true")
-    sp_run = ssub.add_parser("run", help="立即执行一次自动签到（默认前台可见；--via-task 走任务计划后台触发）")
-    sp_run.add_argument("--via-task", action="store_true", help="通过 schtasks /Run 后台触发已安装的计划任务")
+    sp_run = ssub.add_parser("run", help="立即执行一次自动签到（默认前台可见；--via-task 在计划任务在册时后台触发、VBS 兜底时直接执行）")
+    sp_run.add_argument("--via-task", action="store_true", help="通过 schtasks /Run 后台触发已安装的计划任务（若为登录启动项 VBS 兜底则直接执行一次）")
 
     s = sub.add_parser("chat", aliases=["ask", "run", "exec"], help="直接指挥豆包工作原生 Agent 执行任务（支持本地工具/电脑操作，非网页版聊天）")
     s.add_argument("prompt", nargs="?", help="任务指令；省略或传 - 则从标准输入读取")
@@ -1094,7 +1145,7 @@ def build_parser() -> argparse.ArgumentParser:
     bsess.add_argument("--json", action="store_true")
 
     s = sub.add_parser("acp", help="以标准 ACP (Agent Client Protocol) stdio 服务运行，供其他 Agent 调用")
-    s.add_argument("--account", "-a", default=None, help="固定使用的已保存账号别名（也可在 session/new 的 _meta.account 指定）")
+    s.add_argument("--account", "-a", default=None, help="固定绑定的已保存账号别名（默认主号/唯一/最早账号；_meta.account 仅允许与该账号一致）")
     s.add_argument("--permission", choices=["allow", "deny", "manual"], default="allow")
     s.add_argument("--timeout", type=float, default=600.0, help="单次任务最长执行秒数（默认 600）")
     s.add_argument("--visible", action="store_true", help="使用可见窗口而非 headless")
@@ -1178,6 +1229,12 @@ def main(argv=None):
     # argv=None 时自动识别 dw-* 垫片调用（例如 dw-doctor -> doctor，dw-tools -> tools）
     argv = catalog.resolve_shim_argv(sys.argv[0], sys.argv[1:]) if argv is None else list(argv)
 
+    # 参数解析阶段的 --json 标志也参与错误结构化输出判定（S-105）：CLI 与 tools call 统一“业务退出码 0/1，2 仅保留给超时/取消”
+    wants_json = any(
+        isinstance(a, str) and (a == "--json" or (a.startswith("--json=") and a.split("=", 1)[1].lower() not in ("0", "false", "no")))
+        for a in argv
+    )
+
     known = catalog.all_cli_tokens() | {"-h", "--help", "-v", "--version"}
     if argv and argv[0] not in known and not argv[0].startswith("-"):
         try:
@@ -1187,7 +1244,16 @@ def main(argv=None):
             pass
 
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        return 0 if code == 0 else 1
+    except DWTKError as e:
+        print(f"[错误] {e}", file=sys.stderr)
+        if wants_json:
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+        return 1
     if not args.cmd:
         parser.print_help()
         return 0
@@ -1205,6 +1271,8 @@ def main(argv=None):
         rc = fn(args)
     except DWTKError as e:
         print(f"[错误] {e}", file=sys.stderr)
+        if wants_json:
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
         rc = 1
     except KeyboardInterrupt:
         print("\n已取消操作。", file=sys.stderr)

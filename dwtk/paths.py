@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """路径、原子写入、跨平台互斥锁与安全目录约束。"""
 
+import argparse
 import contextlib
 import json
 import os
@@ -12,6 +13,17 @@ from pathlib import Path
 
 class DWTKError(Exception):
     pass
+
+
+class CLIArgumentParser(argparse.ArgumentParser):
+    """参数错误抛 DWTKError（由顶层统一映射为退出码 1）而非 SystemExit(2)。
+
+    argparse 在 add_subparsers() 时会将 parser_class 继承为当前 parser 的类型，
+    因此只需根解析器使用本类，所有子命令参数错误同样统一抛出 DWTKError。
+    """
+
+    def error(self, message):
+        raise DWTKError(f"参数错误: {message}")
 
 
 def home_dir() -> Path:
@@ -87,8 +99,13 @@ def read_json(path: Path, default=None):
     path = Path(path)
     if not path.exists():
         return default
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise DWTKError(f"本地配置文件已损坏（非合法 JSON）: {path}（{e}）。请检查或从备份恢复，切勿强行覆盖。") from e
+    except OSError as e:
+        raise DWTKError(f"读取本地配置文件失败: {path}（{e}）") from e
 
 
 def is_inside(child: Path, parent: Path) -> bool:
@@ -97,6 +114,19 @@ def is_inside(child: Path, parent: Path) -> bool:
         return True
     except ValueError:
         return False
+
+
+def is_reparse_point(path: Path) -> bool:
+    """是否为符号链接或 NTFS 重解析点（含 Junction），不跟随链接目标。"""
+    try:
+        if Path(path).is_symlink():
+            return True
+        if os.name == "nt":
+            attrs = getattr(os.lstat(str(path)), "st_file_attributes", 0)
+            return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    except OSError:
+        return False
+    return False
 
 
 @contextlib.contextmanager

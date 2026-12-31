@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import process
-from .paths import DWTKError, atomic_write_json, home_dir, read_json, workspace_meta_path
+from .paths import DWTKError, atomic_write_json, file_lock, home_dir, read_json, workspace_meta_path
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
@@ -98,71 +98,112 @@ def link_path_for(profile: dict) -> Path:
 
 
 def apply_for_profile(profile: dict, shared_skills_dir=None) -> dict:
-    meta = _load_meta()
-    target = Path(shared_skills_dir or meta["shared_skills_dir"]).resolve()
-    target.mkdir(parents=True, exist_ok=True)
-    link = link_path_for(profile)
-    udd = profile["user_data_dir"]
-    if process.find_running_instance(udd):
-        raise DWTKError(f"账号 '{profile['alias']}' 的实例正在运行；请先 dwtool stop {profile['alias']} 再调整工作区链接")
+    with file_lock("workspace", timeout=30.0):
+        meta = _load_meta()
+        target = Path(shared_skills_dir or meta["shared_skills_dir"]).resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        link = link_path_for(profile)
+        udd = profile["user_data_dir"]
+        if process.find_running_instance(udd):
+            raise DWTKError(f"账号 '{profile['alias']}' 的实例正在运行；请先 dwtool stop {profile['alias']} 再调整工作区链接")
 
-    alias = profile["alias"]
-    binfo = meta["bindings"].get(alias, {"backups": []})
-    binfo["link_path"] = str(link)
-    binfo["target"] = str(target)
-    binfo["backups"] = list(binfo.get("backups", []))
+        alias = profile["alias"]
+        binfo = meta["bindings"].get(alias, {"backups": []})
+        binfo["link_path"] = str(link)
+        binfo["target"] = str(target)
+        binfo["backups"] = list(binfo.get("backups", []))
+        meta["bindings"][alias] = binfo
 
-    if os.path.lexists(str(link)):
-        if is_junction(link):
-            if os.path.normcase(os.path.realpath(str(link))) == os.path.normcase(str(target)):
-                binfo["applied_at"] = int(time.time())
-                meta["bindings"][alias] = binfo
+        if os.path.lexists(str(link)):
+            if is_junction(link):
+                if os.path.normcase(os.path.realpath(str(link))) == os.path.normcase(str(target)):
+                    binfo["applied_at"] = int(time.time())
+                    _save_meta(meta)
+                    return {"alias": alias, "link": str(link), "target": str(target), "changed": False}
+                remove_link_only(link)
+            else:
+                # 原目录完整移入备份区，绝不删除
+                bdir = home_dir() / "backups" / f"ws-{time.strftime('%Y%m%d-%H%M%S')}"
+                bdir.mkdir(parents=True, exist_ok=True)
+                bdest = bdir / f"{alias}_skills"
+                suffix = 0
+                while os.path.lexists(str(bdest)):
+                    suffix += 1
+                    bdest = bdir / f"{alias}_skills_{suffix}"
+                shutil.move(str(link), str(bdest))
+                binfo["backups"].append(str(bdest))
+
+        # 关键顺序（P-104）：在 create_junction 之前先把含 backups 的绑定元数据落盘，保证任何失败现场都有据可查
+        _save_meta(meta)
+
+        try:
+            create_junction(link, target)
+        except Exception as e:
+            restored_here = False
+            rollback_err = None
+            try:
+                if os.path.lexists(str(link)) and is_junction(link):
+                    remove_link_only(link)
+                if binfo["backups"]:
+                    latest = binfo["backups"][-1]
+                    if os.path.isdir(latest) and not os.path.lexists(str(link)):
+                        shutil.move(latest, str(link))
+                        binfo["backups"].pop()
+                        restored_here = True
+                        if not binfo["backups"]:
+                            meta["bindings"].pop(alias, None)
                 _save_meta(meta)
-                return {"alias": alias, "link": str(link), "target": str(target), "changed": False}
-            remove_link_only(link)
-        else:
-            # 原目录完整移入备份区，绝不删除
-            bdir = home_dir() / "backups" / f"ws-{time.strftime('%Y%m%d-%H%M%S')}"
-            bdir.mkdir(parents=True, exist_ok=True)
-            bdest = bdir / f"{alias}_skills"
-            shutil.move(str(link), str(bdest))
-            binfo["backups"].append(str(bdest))
+            except Exception as rexc:
+                rollback_err = rexc
+                try:
+                    # 自动还原未完成时保留 meta 中的 backups 记录，供 dwtool workspace rollback 再次找回
+                    meta["bindings"][alias] = binfo
+                    _save_meta(meta)
+                except Exception:
+                    pass
+            msg = f"账号 '{alias}' 工作区绑定失败: {e}"
+            if rollback_err is not None:
+                msg += f"；原位自动恢复未完成，备份已保留在元数据（可执行 dwtool workspace rollback {alias} 找回）: {rollback_err}"
+            elif restored_here:
+                msg += "（已自动将原 skills 目录恢复到原位并回滚本次绑定记录）"
+            else:
+                msg += "（已回滚本次绑定记录）"
+            raise DWTKError(msg) from e
 
-    create_junction(link, target)
-    binfo["applied_at"] = int(time.time())
-    meta["bindings"][alias] = binfo
-    _save_meta(meta)
-    return {"alias": alias, "link": str(link), "target": str(target), "changed": True}
+        binfo["applied_at"] = int(time.time())
+        _save_meta(meta)
+        return {"alias": alias, "link": str(link), "target": str(target), "changed": True}
 
 
 def rollback_profile(alias: str, profile: Optional[dict]) -> dict:
-    meta = _load_meta()
-    binfo = meta["bindings"].get(alias)
-    if not binfo:
-        return {"alias": alias, "rolled_back": False, "message": "没有工作区绑定记录"}
-    udd = profile.get("user_data_dir") if profile else (binfo.get("link_path", ""))
-    if profile and process.find_running_instance(profile["user_data_dir"]):
-        raise DWTKError(f"账号 '{alias}' 实例正在运行，请先停止后再回滚")
-    link = Path(binfo["link_path"])
-    if os.path.lexists(str(link)) and is_junction(link):
-        remove_link_only(link)
-    backups = binfo.get("backups", [])
-    restored = ""
-    while backups:
-        bpath = backups.pop()
-        if os.path.isdir(bpath) and not os.path.lexists(str(link)):
-            link.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(bpath, str(link))
-            restored = bpath
-            break
-    binfo["rolled_back_at"] = int(time.time())
-    if not backups and not restored:
-        # 全部回滚完成，移除绑定记录
-        meta["bindings"].pop(alias, None)
-    else:
-        meta["bindings"][alias] = binfo
-    _save_meta(meta)
-    return {"alias": alias, "rolled_back": True, "restored_from": restored, "message": "已恢复原目录" if restored else "已移除共享链接（应用前原本无 skills 目录）"}
+    with file_lock("workspace", timeout=30.0):
+        meta = _load_meta()
+        binfo = meta["bindings"].get(alias)
+        if not binfo:
+            return {"alias": alias, "rolled_back": False, "message": "没有工作区绑定记录"}
+        udd = profile.get("user_data_dir") if profile else (binfo.get("link_path", ""))
+        if profile and process.find_running_instance(profile["user_data_dir"]):
+            raise DWTKError(f"账号 '{alias}' 实例正在运行，请先停止后再回滚")
+        link = Path(binfo["link_path"])
+        if os.path.lexists(str(link)) and is_junction(link):
+            remove_link_only(link)
+        backups = binfo.get("backups", [])
+        restored = ""
+        while backups:
+            bpath = backups.pop()
+            if os.path.isdir(bpath) and not os.path.lexists(str(link)):
+                link.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(bpath, str(link))
+                restored = bpath
+                break
+        binfo["rolled_back_at"] = int(time.time())
+        if not backups and not restored:
+            # 全部回滚完成，移除绑定记录
+            meta["bindings"].pop(alias, None)
+        else:
+            meta["bindings"][alias] = binfo
+        _save_meta(meta)
+        return {"alias": alias, "rolled_back": True, "restored_from": restored, "message": "已恢复原目录" if restored else "已移除共享链接（应用前原本无 skills 目录）"}
 
 
 def workspace_status(profiles: dict) -> list:
