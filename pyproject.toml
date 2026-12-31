@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "doubao-work-toolkit"
-version = "0.2.0"
-description = "Local sidecar toolkit for Doubao Work: multi-account isolation, automated check-in, native task CLI and ACP bridge."
+version = "0.3.0"
+description = "Local sidecar toolkit for Doubao Work: multi-account isolation, automated check-in, native task CLI, dw-* command shims and ACP bridge."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -14,7 +14,30 @@ dependencies = []
 [project.scripts]
 dwtool = "dwtk.cli:main"
 dwtk = "dwtk.cli:main"
-dw-acp = "dwtk.acp:main"
+dw = "dwtk.cli:main"
+dw-help = "dwtk.cli:main"
+dw-tools = "dwtk.cli:main"
+dw-tool = "dwtk.cli:main"
+dw-login = "dwtk.cli:main"
+dw-list = "dwtk.cli:main"
+dw-status = "dwtk.cli:main"
+dw-switch = "dwtk.cli:main"
+dw-stop = "dwtk.cli:main"
+dw-remove = "dwtk.cli:main"
+dw-trash = "dwtk.cli:main"
+dw-audit = "dwtk.cli:main"
+dw-checkin = "dwtk.cli:main"
+dw-schedule = "dwtk.cli:main"
+dw-chat = "dwtk.cli:main"
+dw-bridge = "dwtk.cli:main"
+dw-acp = "dwtk.cli:main"
+dw-models = "dwtk.cli:main"
+dw-skills = "dwtk.cli:main"
+dw-usage = "dwtk.cli:main"
+dw-workspace = "dwtk.cli:main"
+dw-doctor = "dwtk.cli:main"
+dw-cleanup = "dwtk.cli:main"
+dwchat = "dwtk.cli:main"
 
 [tool.setuptools]
 packages = ["dwtk"]

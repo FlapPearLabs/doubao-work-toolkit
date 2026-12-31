@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import VERSION, cdp, process, workspace
+from . import VERSION, catalog, cdp, process, workspace
 from .paths import ensure_home, home_dir, is_inside
 from .vault import load_profiles
 
@@ -82,6 +82,25 @@ def run_doctor(probe: bool = False) -> dict:
     profiles = load_profiles()
     bad_dirs = [a for a, p in profiles.items() if not Path(p.get("user_data_dir", "")).is_dir()]
     add("vault_profiles", not bad_dirs, f"已保存 {len(profiles)} 个账号档案" + (f"；目录缺失: {bad_dirs}" if bad_dirs else "，目录均存在"))
+
+    # 启动器与自包含运行库完整性检查
+    bin_dir = home_dir() / "bin"
+    expected_cmds = list(catalog.launcher_map().keys())
+    missing_launchers = [f"{name}.cmd" for name in expected_cmds if not (bin_dir / f"{name}.cmd").is_file()]
+    add(
+        "dw_launchers",
+        not missing_launchers,
+        f"{bin_dir} 下已有 {len(expected_cmds) - len(missing_launchers)}/{len(expected_cmds)} 个启动器（含 dw-* 垫片）"
+        + (f"；缺失: {missing_launchers[:5]}（重新运行 install.py 补齐）" if missing_launchers else "（含 dw-help / dw-tools / dw-doctor）"),
+    )
+    lib_pkg = home_dir() / "lib" / "dwtk"
+    required_mods = ("cli.py", "bridge.py", "acp.py", "catalog.py", "insights.py", "cleanup.py")
+    missing_mods = [m for m in required_mods if not (lib_pkg / m).is_file()]
+    add(
+        "self_contained_lib",
+        not missing_mods,
+        f"自包含运行库 {lib_pkg} " + ("模块齐全（不依赖项目源码目录）" if not missing_mods else f"缺少模块: {missing_mods}（请运行 install.py）"),
+    )
 
     if probe:
         probe_root = home_dir() / "profiles" / f"_doctor_probe_{int(time.time())}"

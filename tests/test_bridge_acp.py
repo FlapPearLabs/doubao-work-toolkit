@@ -25,7 +25,8 @@ class FakeBridge:
     def _resolve_profile(self):
         return self.account or "主号", {}
 
-    def prompt(self, text, session_id=None, conversation_id=None, timeout=None, on_chunk=None, on_status=None, cancel_event=None):
+    def prompt(self, text, session_id=None, conversation_id=None, timeout=None, cwd=None, on_chunk=None, on_status=None, cancel_event=None):
+        self.last_cwd = cwd
         if on_status:
             on_status("工具/步骤: 查询本机时间")
         if on_chunk:
