@@ -40,7 +40,10 @@ def remove_link_only(path: Path):
     if not is_junction(path):
         raise DWTKError(f"拒绝按链接删除普通目录/文件: {path}")
     if os.name == "nt":
-        os.rmdir(str(path))  # 对目录 Junction / 目录符号链接，rmdir 只移除重解析点
+        try:
+            os.rmdir(str(path))  # 对目录 Junction / 目录符号链接，rmdir 只移除重解析点
+        except NotADirectoryError:
+            path.unlink()  # 文件符号链接/文件重解析点改用 unlink，绝不跟随目标
     else:
         path.unlink()
 

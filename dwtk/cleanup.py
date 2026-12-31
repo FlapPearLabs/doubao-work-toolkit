@@ -11,16 +11,27 @@ import time
 from pathlib import Path
 
 from .paths import home_dir, is_inside
+from .workspace import is_junction, remove_link_only
+
+
+def _is_link_or_junction(p: Path) -> bool:
+    return is_junction(p) or p.is_symlink()
 
 
 def _dir_size_bytes(p: Path, max_entries: int = 20000) -> int:
+    """统计目录体积时不跟随任何符号链接或目录 Junction，避免跨目录重复计量或越界扫描。"""
     total = 0
     count = 0
     try:
-        for root, _dirs, files in os.walk(p):
+        for root, dirs, files in os.walk(p, followlinks=False):
+            # 原地剔除链接/联接目录，阻止 os.walk 下钻进目标目录
+            dirs[:] = [d for d in dirs if not _is_link_or_junction(Path(root) / d)]
             for f in files:
+                fp = Path(root) / f
+                if _is_link_or_junction(fp):
+                    continue
                 try:
-                    total += (Path(root) / f).stat().st_size
+                    total += fp.stat().st_size
                     count += 1
                 except OSError:
                     continue
@@ -29,6 +40,34 @@ def _dir_size_bytes(p: Path, max_entries: int = 20000) -> int:
     except OSError:
         pass
     return total
+
+
+def _strip_nested_reparse_points(root_dir: Path) -> None:
+    """在删除普通目录前，先自底向上剥离其内部所有嵌套的链接/Junction（只删链接本身）。
+
+    防止普通子目录内部藏有指向其他目录的 Junction 时，rmtree 遍历误伤链接目标内容。
+    """
+    try:
+        for root, dirs, files in os.walk(str(root_dir), topdown=False, followlinks=False):
+            for d in dirs:
+                dp = Path(root) / d
+                if _is_link_or_junction(dp):
+                    try:
+                        if is_junction(dp):
+                            remove_link_only(dp)
+                        else:
+                            dp.unlink()
+                    except OSError:
+                        pass
+            for f in files:
+                fp = Path(root) / f
+                if _is_link_or_junction(fp):
+                    try:
+                        fp.unlink()
+                    except OSError:
+                        pass
+    except OSError:
+        pass
 
 
 def inspect_runtime_hygiene(large_log_mb: int = 50) -> dict:
@@ -62,12 +101,12 @@ def inspect_runtime_hygiene(large_log_mb: int = 50) -> dict:
 
     stale_tmp = []
     tmp_entries = 0
-    tmp_bytes = _dir_size_bytes(tmp_dir) if tmp_dir.is_dir() else 0
-    if tmp_dir.is_dir():
+    tmp_bytes = _dir_size_bytes(tmp_dir) if tmp_dir.is_dir() and not _is_link_or_junction(tmp_dir) else 0
+    if tmp_dir.is_dir() and not _is_link_or_junction(tmp_dir):
         for child in sorted(tmp_dir.iterdir()):
             tmp_entries += 1
             try:
-                age_h = (now - child.stat().st_mtime) / 3600
+                age_h = (now - child.lstat().st_mtime) / 3600
             except OSError:
                 continue
             if age_h >= 24:
@@ -101,16 +140,17 @@ def inspect_runtime_hygiene(large_log_mb: int = 50) -> dict:
 def cleanup_toolkit_home(dry_run: bool = False, days: float = 7.0, max_age_hours: float = 24.0) -> dict:
     """清理 Toolkit Home 下的陈旧临时文件与过期日志。
 
-    - tmp/ 下超过 max_age_hours 未修改的文件/子目录；
-    - logs/ 下除 checkin.log、bridge_usage.jsonl 外超过 days 天未写入且非锁定的 .log/.log.* 文件。
+    - tmp/ 下超过 max_age_hours 未修改的直属文件/子目录/目录联接（联接只解除自身，绝不删目标）；
+    - logs/ 下除 checkin.log、bridge_usage.jsonl 外超过 days 天未写入且非锁定的 .log/.log.* 直属文件。
     绝不删除 checkin.log、bridge_usage.jsonl 或最近 24h 内修改的文件。
+    removed 与 skipped 互斥：只有真实删除成功（dry-run 下为计划删除）的项才进入 removed。
     """
     home = home_dir().resolve()
-    tmp_dir = (home / "tmp").resolve()
-    logs_dir = (home / "logs").resolve()
+    tmp_dir = home / "tmp"
+    logs_dir = home / "logs"
     for p in (tmp_dir, logs_dir):
-        if p != home and not is_inside(p, home):
-            raise RuntimeError(f"拒绝在 Toolkit Home 之外执行清理: {p}")
+        if os.path.lexists(str(p)) and _is_link_or_junction(p):
+            raise RuntimeError(f"拒绝清理：目标目录本身是链接/联接，可能导致越界: {p}")
 
     now = time.time()
     removed = []
@@ -120,29 +160,62 @@ def cleanup_toolkit_home(dry_run: bool = False, days: float = 7.0, max_age_hours
 
     def _try_remove(target: Path, reason: str):
         nonlocal freed_bytes
-        resolved = target.resolve()
-        if resolved in (home, tmp_dir, logs_dir) or not is_inside(resolved, home):
-            skipped.append({"path": str(target), "reason": "安全边界保护，跳过"})
+        # 词法绝对路径校验：不先 resolve()，避免 Junction 被解引用成目标目录
+        target_abs = Path(os.path.abspath(str(target)))
+        if target_abs.parent not in (tmp_dir, logs_dir) or target_abs in (home, tmp_dir, logs_dir):
+            skipped.append({"path": str(target), "reason": "安全边界保护（仅允许 tmp/logs 直属子项），跳过"})
             return
+
+        rel_str = str(target_abs.relative_to(home))
+        is_link = _is_link_or_junction(target_abs)
+        if is_link:
+            # 链接/联接本体：只解除链接本身，目标体积不计入释放空间
+            if dry_run:
+                removed.append({"path": rel_str, "reason": reason + "（仅计划解除链接本身）", "bytes": 0})
+                return
+            try:
+                if is_junction(target_abs):
+                    remove_link_only(target_abs)
+                else:
+                    target_abs.unlink()
+                removed.append({"path": rel_str, "reason": reason + "（仅解除链接，目标未动）", "bytes": 0})
+            except OSError as e:
+                skipped.append({"path": str(target_abs), "reason": f"解除链接失败: {e}"})
+            return
+
         try:
-            size = resolved.stat().st_size if resolved.is_file() else _dir_size_bytes(resolved)
+            if target_abs.is_dir():
+                size = _dir_size_bytes(target_abs)
+            elif target_abs.is_file():
+                size = target_abs.stat().st_size
+            else:
+                size = 0
         except OSError:
             size = 0
-        removed.append({"path": str(resolved.relative_to(home)), "reason": reason, "bytes": size})
-        if not dry_run:
-            try:
-                if resolved.is_dir() and not resolved.is_symlink():
-                    shutil.rmtree(str(resolved), ignore_errors=False)
-                else:
-                    resolved.unlink(missing_ok=True)
-                freed_bytes += size
-            except OSError as e:
-                skipped.append({"path": str(target), "reason": f"删除失败（可能正被占用）: {e}"})
+
+        if dry_run:
+            removed.append({"path": rel_str, "reason": reason, "bytes": size})
+            freed_bytes += size
+            return
+
+        try:
+            if target_abs.is_dir():
+                _strip_nested_reparse_points(target_abs)
+                shutil.rmtree(str(target_abs), ignore_errors=False)
+            else:
+                target_abs.unlink(missing_ok=True)
+        except OSError as e:
+            skipped.append({"path": str(target_abs), "reason": f"删除失败（可能正被占用）: {e}"})
+            return
+
+        # 仅在删除成功后登记 removed 与释放字节数
+        removed.append({"path": rel_str, "reason": reason, "bytes": size})
+        freed_bytes += size
 
     if tmp_dir.is_dir():
         for child in sorted(tmp_dir.iterdir()):
             try:
-                age_h = (now - child.stat().st_mtime) / 3600
+                age_h = (now - child.lstat().st_mtime) / 3600
             except OSError:
                 continue
             if age_h >= max_age_hours:
@@ -150,12 +223,15 @@ def cleanup_toolkit_home(dry_run: bool = False, days: float = 7.0, max_age_hours
 
     if logs_dir.is_dir():
         for f in sorted(logs_dir.iterdir()):
-            if not f.is_file() or f.name in protected_names:
+            if f.name in protected_names:
+                continue
+            # 只对文件或文件链接做扩展名筛选，跳过目录
+            if not is_junction(f) and not f.is_file():
                 continue
             if not (f.name.endswith(".log") or ".log." in f.name):
                 continue
             try:
-                age_d = (now - f.stat().st_mtime) / 86400
+                age_d = (now - f.lstat().st_mtime) / 86400
             except OSError:
                 continue
             if age_d >= days:
@@ -168,5 +244,9 @@ def cleanup_toolkit_home(dry_run: bool = False, days: float = 7.0, max_age_hours
         "removed": removed,
         "freed_mb": round(freed_bytes / 1024 / 1024, 2),
         "skipped": skipped,
-        "note": "演练模式，未实际删除（去掉 --dry-run 执行清理）" if dry_run else "清理完成（已自动跳过活跃日志与锁定文件）",
+        "note": (
+            "演练模式：removed 为计划删除清单，未实际删除（去掉 --dry-run 执行清理）"
+            if dry_run
+            else "清理完成（removed 均为实际删除成功项，失败与受保护项见 skipped）"
+        ),
     }

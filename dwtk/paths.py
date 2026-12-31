@@ -151,6 +151,58 @@ def file_lock(name: str = "vault", timeout: float = 30.0):
         f.close()
 
 
+def walk_json_by_keys(obj, wanted_keys, max_depth: int = 6, max_list_items: int = 20, case_insensitive: bool = True):
+    """递归遍历 JSON 字典/列表，产出 (命中的键名, 值) 列表（供身份/接口字段提取共用，J-02）。"""
+    wanted = {str(k).lower() for k in wanted_keys} if case_insensitive else set(wanted_keys)
+    out = []
+
+    def _walk(node, depth: int):
+        if depth > max_depth:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                ks = str(k).lower() if case_insensitive else str(k)
+                key_cmp = ks if case_insensitive else ks
+                if key_cmp in wanted:
+                    out.append((ks, v))
+                if isinstance(v, (dict, list)):
+                    _walk(v, depth + 1)
+        elif isinstance(node, list):
+            for item in node[:max_list_items]:
+                _walk(item, depth + 1)
+
+    _walk(obj, 0)
+    return out
+
+
+def find_first_json_scalar(obj, keys, predicate=None, max_depth: int = 8, max_list_items: int = 30):
+    """在 JSON 树中按给定候选键名顺序（字典内优先）查找第一个满足 predicate 的值，找不到返回 None。"""
+    key_list = list(keys)
+
+    def _walk(node, depth):
+        if depth > max_depth:
+            return None
+        if isinstance(node, dict):
+            for k in key_list:
+                if k in node:
+                    v = node[k]
+                    if predicate is None or predicate(v):
+                        return v
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    r = _walk(v, depth + 1)
+                    if r is not None:
+                        return r
+        elif isinstance(node, list):
+            for item in node[:max_list_items]:
+                r = _walk(item, depth + 1)
+                if r is not None:
+                    return r
+        return None
+
+    return _walk(obj, 0)
+
+
 def mask_uid(uid: str) -> str:
     s = str(uid or "")
     if len(s) <= 6:

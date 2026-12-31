@@ -53,7 +53,7 @@ class TestDPAPI(ToolkitTestBase):
         f = self.tmp / "vault" / "test.dpapi"
         dpapi.write_encrypted_file(f, secret)
         self.assertNotIn(b"123456789", f.read_bytes())
-        self.assertEqual(dpapi.read_encrypted_file(f), secret)
+        self.assertEqual(dpapi.unprotect_bytes(f.read_bytes()), secret)
 
 
 class TestVaultAndTombstones(ToolkitTestBase):
@@ -113,14 +113,20 @@ class TestScheduleModule(ToolkitTestBase):
         self.assertEqual(info["command"], "C:\\Python312\\pythonw.exe")
         self.assertIn("scheduled_entry.py", info["arguments"])
 
-    def test_build_task_tr_uses_lib_not_repo(self):
+    def test_install_task_targets_lib_not_repo(self):
         from dwtk import schedule
-        with mock.patch.object(schedule, "runtime_lib_dir", return_value=Path("C:/Users/x/.doubaowork-toolkit/lib")), \
-             mock.patch.object(schedule, "_pythonw_exe", return_value=Path("C:/Python312/pythonw.exe")):
-            tr = schedule.build_task_tr()
-        self.assertIn("scheduled_entry.py", tr)
-        self.assertIn("pythonw.exe", tr)
-        self.assertNotIn("chats\\", tr)
+        fake_lib = Path("C:/Users/x/.doubaowork-toolkit/lib")
+        with mock.patch.object(schedule, "runtime_lib_dir", return_value=fake_lib), \
+             mock.patch.object(schedule, "_entry_script", return_value=fake_lib / "scheduled_entry.py"), \
+             mock.patch.object(schedule, "sync_runtime_package", return_value=fake_lib), \
+             mock.patch.object(schedule, "_pythonw_exe", return_value=Path("C:/Python312/pythonw.exe")), \
+             mock.patch.object(schedule, "_run_powershell", return_value=type("R", (), {"returncode": 0, "stderr": b"", "stdout": b""})()), \
+             mock.patch.object(schedule.subprocess, "run", return_value=type("R", (), {"returncode": 1, "stderr": b"", "stdout": b""})()):
+            r = schedule.install_task()
+        cmdline = f"{r['command']} {r['arguments']}"
+        self.assertIn("scheduled_entry.py", cmdline)
+        self.assertIn("pythonw.exe", cmdline)
+        self.assertNotIn("chats\\", cmdline)
 
     def test_wait_for_network_retries(self):
         from dwtk import schedule

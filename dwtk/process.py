@@ -114,8 +114,8 @@ def query_processes() -> list:
 
 
 def extract_switch(cmdline: str, key: str) -> Optional[str]:
-    """兼容 Windows 三种命令行写法：
-    "--user-data-dir=C:\\a b"   /  --user-data-dir="C:\\a b"   /  --user-data-dir=C:\\path
+    """兼容 Windows 命令行写法（含未加引号但带空格的 user-data-dir 路径）：
+    "--user-data-dir=C:\\a b"   /  --user-data-dir="C:\\a b"   /  --user-data-dir=C:\\a b --next-flag
     """
     esc = re.escape(key)
     m2 = re.search(r'"--' + esc + r'=([^"]+)"', cmdline or "")
@@ -124,10 +124,88 @@ def extract_switch(cmdline: str, key: str) -> Optional[str]:
     m3 = re.search(r'--' + esc + r'="([^"]+)"', cmdline or "")
     if m3:
         return m3.group(1).strip()
+    if key.lower() == "user-data-dir":
+        m_ud = re.search(r'--' + esc + r'=([^\n]+?)(?:\s+--[^\s"]+|$)', cmdline or "", re.IGNORECASE)
+        if m_ud:
+            return m_ud.group(1).strip().strip('"').strip() or None
     m4 = re.search(r'--' + esc + r'=([^\s"]+)', cmdline or "")
     if m4:
         return m4.group(1).strip()
     return None
+
+
+def command_line_matches_user_data_dir(cmdline: Optional[str], user_data_dir) -> bool:
+    """判断进程命令行是否精确以指定 --user-data-dir 启动（拒绝裸子串包含误匹配）。"""
+    if not cmdline or not user_data_dir:
+        return False
+    got = extract_switch(cmdline, "user-data-dir")
+    if not got:
+        return False
+    return norm_path(got).lower() == norm_path(str(user_data_dir)).lower()
+
+
+def select_pids_for_termination(procs: list, user_data_dir, exclude_pids: Optional[set] = None) -> list:
+    """纯函数：从 Win32_Process 记录列表筛出可强杀的 PID（精确 Profile 匹配 + 排除自身祖先链）。"""
+    exclude = {int(x) for x in (exclude_pids or set()) if x}
+    out = []
+    seen = set()
+    for p in procs or []:
+        pid = _to_int(p.get("ProcessId")) or 0
+        if pid <= 0 or pid in exclude or pid in seen:
+            continue
+        if command_line_matches_user_data_dir(p.get("CommandLine"), user_data_dir):
+            out.append(pid)
+            seen.add(pid)
+    return out
+
+
+def _query_all_processes() -> list:
+    """纯 CIM 查询全部进程（脚本内不拼接任何用户路径字符串，避免注入与编码问题）。"""
+    ps = (
+        "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+        "Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress"
+    )
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True, timeout=25,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        return []
+    raw = r.stdout or b""
+    for enc in ("utf-8", "mbcs"):
+        try:
+            text = raw.decode(enc).strip()
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        text = raw.decode("utf-8", "replace").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except Exception:
+        return []
+    if isinstance(data, dict):
+        return [data]
+    return data if isinstance(data, list) else []
+
+
+def _ancestor_pids(all_procs: list, start_pid: int) -> set:
+    """收集 start_pid 自身及沿 ParentProcessId 上溯的全部祖先 PID（防止强杀误伤自身调用链）。"""
+    by_pid = {}
+    for p in all_procs:
+        pid = _to_int(p.get("ProcessId"))
+        if pid:
+            by_pid[pid] = _to_int(p.get("ParentProcessId")) or 0
+    result = {start_pid}
+    cur = by_pid.get(start_pid, 0)
+    while cur and cur not in result:
+        result.add(cur)
+        cur = by_pid.get(cur, 0)
+    return result
 
 
 def is_under_toolkit_home(user_data_dir: str) -> bool:
@@ -174,10 +252,9 @@ def list_browser_instances() -> list:
 
 
 def _pid_for_user_data_dir(pid: int, user_data_dir: str) -> bool:
-    target = norm_path(user_data_dir).lower()
-    for info in query_processes():
+    for info in _query_all_processes():
         if info.get("ProcessId") == pid:
-            return target in (info.get("CommandLine") or "").lower()
+            return command_line_matches_user_data_dir(info.get("CommandLine"), user_data_dir)
     return False
 
 
@@ -315,37 +392,45 @@ def launch_instance(
 
 
 def _terminate_pids_matching(user_data_dir: Path):
-    """结束所有命令行精确引用该 user-data-dir 的进程（含 editor-server.exe 等子进程）。"""
+    """结束所有 --user-data-dir 精确匹配该目录的进程（含 editor-server.exe 等子进程）。
+
+    排除调用方自身及祖先链（powershell/python/cmd 终端）；PowerShell 脚本内不拼接路径。
+    """
     target = norm_path(user_data_dir)
     if not is_under_toolkit_home(target):
         raise DWTKError(f"拒绝强制结束非 Toolkit 目录的进程: {target}")
-    procs = []
-    for info in query_processes():
-        cl = info.get("CommandLine") or ""
-        udir_val = extract_switch(cl, "user-data-dir")
-        if udir_val and norm_path(udir_val) == target:
-            procs.append(int(info["ProcessId"]))
-    # 同时查非 DoubaoWork.exe 但命令行带该路径的子进程（如 editor-server.exe）
-    ps_all = (
-        "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('"
-        + str(user_data_dir).replace("'", "''") + "') -and $_.Name -notlike 'powershell*' } | Select-Object -ExpandProperty ProcessId"
-    )
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_all], capture_output=True, timeout=25)
-    for line in r.stdout.decode("utf-8", "replace").splitlines():
-        line = line.strip()
-        if line.isdigit():
-            procs.append(int(line))
-    pids = sorted(set(p for p in procs if p > 0))
+    all_procs = _query_all_processes()
+    exclude = _ancestor_pids(all_procs, os.getpid())
+    pids = select_pids_for_termination(all_procs, user_data_dir, exclude_pids=exclude)
     if pids:
         args = ["taskkill", "/F", "/T"]
         for pid in pids:
             args.extend(["/PID", str(pid)])
-        subprocess.run(args, capture_output=True, timeout=30)
+        subprocess.run(args, capture_output=True, timeout=30,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         time.sleep(1.5)
+
+
+def _pid_matches_profile_instance(pid: int, udd) -> bool:
+    """强杀/发送 WM_CLOSE 前复核 PID 当前真实命令行仍指向目标 Toolkit Profile（防 PID 复用误杀主客户端）。"""
+    for info in _query_all_processes():
+        if _to_int(info.get("ProcessId")) == int(pid):
+            if str(info.get("Name") or "").lower() != "doubaowork.exe":
+                return False
+            return command_line_matches_user_data_dir(info.get("CommandLine"), udd)
+    for info in query_processes():
+        if _to_int(info.get("ProcessId")) == int(pid):
+            if str(info.get("Name") or "").lower() != "doubaowork.exe":
+                return False
+            return command_line_matches_user_data_dir(info.get("CommandLine"), udd)
+    return False
 
 
 def _request_graceful_exit(inst: dict):
     """尝试优雅退出：先关页面触发 beforeunload/存储提交，再向主进程发 WM_CLOSE（taskkill 不带 /F）。"""
+    udd = inst.get("user_data_dir")
+    if not udd or not is_under_toolkit_home(udd):
+        return
     port = inst.get("debug_port")
     if port and cdp.cdp_ready(port):
         try:
@@ -353,13 +438,16 @@ def _request_graceful_exit(inst: dict):
         except Exception:
             pass
     pid = inst.get("pid")
-    if pid and pid_alive(int(pid)) and os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(pid)], capture_output=True, timeout=10)
+    if pid and pid_alive(int(pid)) and os.name == "nt" and _pid_matches_profile_instance(int(pid), udd):
+        subprocess.run(["taskkill", "/PID", str(int(pid))], capture_output=True, timeout=10,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def graceful_stop_instance(user_data_dir, timeout: float = 12.0, force_after: bool = False) -> bool:
     """先优雅退出并等待；force_after=True（仅限 Toolkit 自有目录）时超时后精确清理所有持有该目录的进程。"""
     user_data_dir = Path(user_data_dir)
+    if not is_under_toolkit_home(str(user_data_dir)):
+        raise DWTKError(f"安全护栏拒绝：只允许关闭 Toolkit Home/profiles 下的实例目录，收到: {user_data_dir}")
     target = norm_path(user_data_dir)
     inst = find_running_instance(user_data_dir)
     if not inst:

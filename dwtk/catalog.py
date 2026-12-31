@@ -51,7 +51,7 @@ COMMAND_SPECS = [
     },
     {
         "name": "usage", "aliases": [], "shims": ["dw-usage"],
-        "category": "agent", "summary": "查看账号额度余量、赠送额度消耗、订阅状态及本地桥接任务统计",
+        "category": "agent", "summary": "查看多额度池/时间窗口/逐批次额度消耗与进度、到期时间、签到入账与积分流水及本地任务统计",
         "interactive": False, "long_running": False,
         "examples": ["dwtool usage", "dwtool usage --local", "dw-usage --json"],
     },
@@ -221,6 +221,11 @@ def all_cli_tokens() -> set:
         tokens.add(spec["name"])
         tokens.update(spec.get("aliases") or [])
     return tokens
+
+
+def is_tools_callable(spec: dict) -> bool:
+    """tools call 是否允许内嵌调用该命令（manifest 展示与运行时闸门共用的单一判定，S-01）。"""
+    return not (spec.get("interactive") or spec.get("long_running") or spec.get("name") == "tools")
 
 
 def canonical_name(name: str) -> str:

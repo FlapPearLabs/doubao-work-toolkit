@@ -1,4 +1,4 @@
-# 命令参考（v0.3.0）
+# 命令参考（v0.3.1）
 
 本工具箱与 `workbuddy-toolkit` 的 `wb-*` 体系对齐：所有功能都可以通过主命令 `dwtool`（别名 `dwtk`、`dw`）调用，也有对应的独立启动器 `dw-<子命令>.cmd`（例如 `dw-doctor` = `dwtool doctor`，`dw-help` = `dwtool help`，`dw-tools` = `dwtool tools`）。
 
@@ -22,9 +22,9 @@ echo "查询 C 盘剩余空间" | dw-chat - --json
 ```
 
 参数：
-- `prompt`（位置参数，可多词拼接；传 `-` 或不传时从 stdin 读取）
+- `prompt`（位置参数，单值；传 `-` 或不传时从 stdin 读取）
 - `--account, -a`：账号别名（默认主号，即已保存的第一个或标记为主号的账号）
-- `--session, -s`：自定义会话标识、`session_id` 或原生 `conversation_id`
+- `--session, --session-id`：自定义会话标识、`session_id` 或原生 `conversation_id`
 - `--new`：忽略旧映射，强制新建原生任务
 - `--cwd`：工作目录提示（新建任务时以 `[工作目录: ...]` 前缀告知豆包工作，续聊自动继承会话 cwd）
 - `--permission`：`allow`（默认，只点“允许/允许本次”）/ `deny`（点拒绝）/ `manual`（不点，等人处理）
@@ -50,7 +50,22 @@ dwtool tools call chat --args - < payload.json
 dwtool tools call chat --args-file payload.json
 ```
 
-安全限制：`tools`、`tool`、`acp` 属于控制台或长驻 stdio 服务，不支持内嵌 `tools call`（请直接以子命令启动）。
+安全限制：`login`（交互扫码）、`tool`（交互控制台）、`acp`（长驻 stdio 服务）、`tools`（嵌套自调用）不支持内嵌 `tools call`（请直接以子命令启动）。`tools --json` 中的 `callable_via_tools_call` 与实际运行闸门使用同一判定函数（`catalog.is_tools_callable`）。
+
+带子命令的工具（`trash`、`workspace`、`schedule`、`bridge`）在 JSON 中通过 `"subcommand"` 指定子命令（也兼容原生 dest 键如 `"bridge_cmd"`），子命令自身的参数放在同一 JSON 对象内：
+```powershell
+# 等价于 dwtool bridge status --json
+'{"subcommand":"status","json":true}' | dwtool tools call bridge --args -
+# 等价于 dwtool trash restore <文件名>
+'{"subcommand":"restore","name":"alias_xxx.json"}' | dwtool tools call trash --args -
+# 等价于 dwtool workspace init --dir <路径>
+'{"subcommand":"init","dir":"D:\\dw\\shared"}' | dwtool tools call workspace --args -
+```
+`tools --json` 的每个工具项中，`subcommands` 列出子命令名，`subcommands_detail` 给出每个子命令的完整参数 Schema，`subcommand_dest` 标出内部 dest 名称。参数缺失、子命令未知或不支持的键在转换阶段即报参数错误（返回退出码 `1`），不会误报为超时退出码 `2`。
+
+特殊字符安全提示：`.cmd` 启动器通过 `%*` 透传命令行参数时，Windows `cmd.exe` 会解释 `&`、`|`、`^`、`%VAR%` 或双引号配对。凡是包含这些字符、复杂引号或换行的任务 prompt / JSON 参数，一律走标准输入（`dw-chat - --json` 或 `dw-tools call <工具> --args -`）或 `--args-file`，或直接调用 `python -m dwtk.cli`（设置 `PYTHONPATH=<HOME>\lib`）而不经 `.cmd` 转发，确保参数按字面值传递、不被 shell 拆拼。
+
+统一退出码约定：`0` 成功；`1` 业务失败（如签到 `need_login`/`failed`、`usage` 查询失败）、参数校验错误、未知命令/工具或一般运行错误；`2` 任务超时或被取消（`chat` 及桥接执行场景）；`3` 网络不可达（`schedule run` / 计划任务入口等待网络超时仍未连通）；`130` Ctrl+C 手动取消。
 
 ### 1.3 `dwtool acp`（垫片 `dw-acp`）
 
@@ -88,21 +103,21 @@ dw-tools --skills         # 与 dw-skills 等价
 - `dw-remove` / `dwtool remove <别名> [--force] [-y]`（别名 `rm`）：移入回收站并写入墓碑防止自动签到复活。
   - 回收站子操作：`--list-trash`、`--restore <文件名>`、`--purge <文件名>`、`--empty-trash`。
 - `dw-trash` / `dwtool trash {list,restore,purge}`：回收站查看、恢复与彻底删除管理。
-- `dw-audit` / `dwtool audit [target] [--scene SCENE] [--visible] [--json]`：只查询各账号当日签到/状态结果而不实际执行签到（给 `status-only` 巡检用）。
+- `dw-audit` / `dwtool audit [target] [--scene SCENE] [--visible] [--json]`：只查询各账号当日签到/状态结果而不实际执行签到（内部等价于给 `checkin` 传 `--status-only` 巡检）。
 - `dw-cleanup` / `dwtool cleanup [--dry-run] [--days 7] [--max-age-hours 24] [--json]`：治理 Toolkit 自有日志与临时目录；严格限制在 `<HOME>\logs` 与 `<HOME>\tmp` 内，保护 `checkin.log` 与 `bridge_usage.jsonl`。
 
 ## 3. 自动签到与计划任务
 
-- `dw-checkin` / `dwtool checkin [别名...] [--visible] [--json]`：手动对指定或全部账号签到（后端原生幂等）。
+- `dw-checkin` / `dwtool checkin [别名] [--visible] [--status-only] [--json]`：手动对指定单个别名或全部账号签到（后端原生幂等）。全部账号状态属于 `success`/`already`/`ok`（巡检为 `ok`）时退出码为 `0`，任一账号 `need_login`/`failed`/`uncertain` 时退出码为 `1`。
 - `dw-schedule` / `dwtool schedule <action>`：
-  - `install [--time HH:MM]`：安装 Windows 计划任务 `DoubaoWorkDailyCheckin`，默认触发器为“用户登录时”（无需固定时刻，电脑不常开也能在下次登录联网后签到），程序自包含在 `<HOME>\lib\scheduled_entry.py` 中，启动后先等待 `www.doubao.com:443` 可连通再逐个账号签到；`--time HH:MM` 额外指定每日触发时刻。
-  - `status [--json]`：查看触发器、Ready 状态、执行命令与自包含库位置。
-  - `remove`：注销计划任务。
-  - `run [--via-task]`：立即运行一次计划任务签到逻辑（`--via-task` 通过计划任务通道触发）。
+  - `install [--time HH:MM]`：安装 Windows 计划任务 `DoubaoWorkDailyCheckin`，默认触发器为“用户登录时”（无需固定时刻，电脑不常开也能在下次登录联网后签到），程序自包含在 `<HOME>\lib\scheduled_entry.py` 中，启动后先等待 `www.doubao.com:443` 可连通再逐个账号签到；`--time HH:MM` 额外指定每日触发时刻。若计划任务 COM 注册被系统策略拒绝（如非管理员策略限制），会自动降级为在当前用户「登录启动文件夹」写入 `DoubaoWorkDailyCheckin.vbs`（UTF-16LE+BOM 编码，隐藏窗口调用同一自包含 `scheduled_entry.py`），保证开机/登录联网后仍能签到；计划任务注册恢复成功时自动删除该 VBS 兜底避免双跑（已有计划任务在册而重装失败时不重复写兜底）。
+  - `status [--json]`：查看触发器类型（计划任务 / 登录启动文件夹兜底 `trigger_kind: startup_vbs_fallback`）、Ready 状态、执行命令与自包含库位置。
+  - `remove`：同时注销计划任务并删除登录启动项兜底；若计划任务本来就不存在也幂等成功返回 `0`。
+  - `run [--via-task]`：立即运行一次计划任务签到逻辑（`--via-task` 通过计划任务通道触发；前台模式业务失败返回 `1`，网络等待超时返回 `3`）。
 
 ## 4. 工作区一致性
 
-- `dw-workspace` / `dwtool workspace init <根目录>`：设定共享工作区（共享 `skills`）。
+- `dw-workspace` / `dwtool workspace init [--dir <根目录>] [--skills-dir <skills路径>]`：设定共享工作区（共享 `skills`）。
 - `dwtool workspace apply`：在账号实例停止的前提下创建 NTFS Junction，将各 Profile 的 `.doubaowork/skills` 指向共享目录，原目录自动备份。
 - `dwtool workspace rollback`：移除联接并原位恢复备份目录。
 - `dwtool workspace status`：查看各 Profile 联接状态。

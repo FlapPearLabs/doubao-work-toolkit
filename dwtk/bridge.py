@@ -164,19 +164,16 @@ class BridgeClient:
 
     # ---------- 基础信息 ----------
 
+    def resolve_account(self) -> tuple:
+        """公开接口：返回当前桥接客户端绑定的 (alias, profile_dict)。"""
+        try:
+            return vault.select_profile(self.account_query)
+        except DWTKError as e:
+            raise BridgeError(str(e)) from e
+
     def _resolve_profile(self):
-        profiles = vault.load_profiles()
-        if not profiles:
-            raise BridgeError("尚未保存任何豆包工作账号，请先运行: dwtool login <别名>")
-        if self.account_query:
-            key = vault.resolve_alias(self.account_query, profiles)
-        elif "主号" in profiles:
-            key = "主号"
-        elif len(profiles) == 1:
-            key = next(iter(profiles.keys()))
-        else:
-            key = sorted(profiles.keys(), key=lambda k: profiles[k].get("created_at", 0))[0]
-        return key, profiles[key]
+        # 兼容内部旧调用，统一委托公开接口
+        return self.resolve_account()
 
     def _ensure_native_target(self, force_navigate_url: Optional[str] = None) -> tuple:
         """确保隔离实例运行并定位原生 doubaowork-chat 页面 target，返回 (port, ws_url)。"""
@@ -399,14 +396,21 @@ class BridgeClient:
         if not text:
             raise BridgeError("任务内容不能为空")
 
-        alias, _prof = self._resolve_profile()
+        alias, _prof = self.resolve_account()
         rec = None
         if session_id:
             rec = get_session_record(session_id)
-            if rec and not conversation_id:
-                conversation_id = rec.get("conversation_id") or None
-            if not cwd and rec:
-                cwd = rec.get("cwd") or None
+            if rec is not None:
+                rec_account = rec.get("account")
+                if rec_account and rec_account != alias:
+                    raise BridgeError(
+                        f"会话 '{session_id}' 属于账号 '{rec_account}'，不能在当前账号 '{alias}' 下续接（多账号会话隔离）。"
+                        f"请为账号 '{alias}' 换用新的 --session 名称，或改用 --account {rec_account} 继续该会话。"
+                    )
+                if not conversation_id:
+                    conversation_id = rec.get("conversation_id") or None
+                if not cwd:
+                    cwd = rec.get("cwd") or None
 
         if not conversation_id and session_id and session_id.isdigit():
             # 调用方直接传入原生数字会话 ID 续聊
@@ -538,13 +542,14 @@ class BridgeClient:
 
             # 持久化会话映射
             if session_id:
-                base_rec = rec or {
+                base_rec = dict(rec) if rec else {
                     "session_id": session_id,
                     "account": alias,
                     "created_at": time.time(),
                     "title": "",
                     "cwd": None,
                 }
+                base_rec["account"] = alias
                 base_rec["conversation_id"] = conv_id or base_rec.get("conversation_id")
                 if cwd:
                     base_rec["cwd"] = cwd

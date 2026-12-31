@@ -555,13 +555,7 @@ def web_session(account: Optional[str] = None, visible: bool = False):
     profiles = vault.load_profiles()
     if not profiles:
         raise DWTKError("尚未保存任何豆包工作账号，请先运行: dwtool login <别名>")
-    if account:
-        key = vault.resolve_alias(account, profiles)
-    elif "主号" in profiles:
-        key = "主号"
-    else:
-        key = sorted(profiles.keys(), key=lambda k: profiles[k].get("created_at", 0))[0]
-    prof = profiles[key]
+    key, prof = vault.select_profile(account, profiles)
     udd = prof["user_data_dir"]
 
     owned_instance = False
@@ -581,7 +575,12 @@ def web_session(account: Optional[str] = None, visible: bool = False):
         target_id = t.get("id")
         if target_id not in before_ids:
             opened_target_id = target_id
-        ws_url = t.get("webSocketDebuggerUrl") or cdp.find_target(port, "doubao.com", "page")["webSocketDebuggerUrl"]
+        ws_url = t.get("webSocketDebuggerUrl") if isinstance(t, dict) else None
+        if not ws_url:
+            fallback_t = cdp.find_target(port, "doubao.com", "page")
+            ws_url = fallback_t.get("webSocketDebuggerUrl") if isinstance(fallback_t, dict) else None
+        if not ws_url:
+            raise DWTKError("未找到可连接的豆包网页 target（无 webSocketDebuggerUrl），请稍后重试或重新运行")
 
         # 确保页面真正完成加载（有的新后台页最初只是 about:blank 或 pending url）
         href_ok = False

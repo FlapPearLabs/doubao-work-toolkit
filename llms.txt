@@ -8,9 +8,9 @@
 ## 安装后的路径（默认 Toolkit Home = `%USERPROFILE%\.doubaowork-toolkit`）
 
 - 自包含运行库：`<HOME>\lib\dwtk`（命令只依赖这里，不依赖 git clone 的源码目录）
-- 启动器目录：`<HOME>\bin`（含 `dwtool.cmd`、`dw.cmd`、全部 `dw-*.cmd` 共 26 个启动器，另有计划任务辅助 `dwtk-scheduled-checkin.cmd`）
+- 启动器目录：`<HOME>\bin`（含 `dwtool.cmd`、`dwtk.cmd`、`dw.cmd`、全部 `dw-*.cmd` 与 `dwchat.cmd` 共 26 个启动器；计划任务与兜底触发器直接运行 `<HOME>\lib\scheduled_entry.py`）
 - ACP 配置示例：`<HOME>\bin\acp-config.json`
-- 计划任务：`DoubaoWorkDailyCheckin`（登录 Windows 触发，自动等待网络连通后对所有已入库账号签到；由 `dwtool schedule` 管理）
+- 计划任务：`DoubaoWorkDailyCheckin`（登录 Windows 触发，自动等待网络连通后对所有已入库账号签到；若计划任务权限被拒会自动降级为登录启动文件夹 VBS 兜底；由 `dwtool schedule` 管理）
 
 ## 外部 AI Agent 最该用的三条入口
 
@@ -20,11 +20,14 @@
    - `--session` 传自定义字符串或上次返回的 `session_id` / 原生 `conversation_id` 即可多轮续聊；加 `--new` 强制开新任务。
    - `--cwd <dir>` 为新任务指定工作目录提示；`--permission allow|deny|manual` 控制原生界面权限弹窗点击策略（默认 `allow` 仅点“允许本次”，不勾“始终允许”）。
    - stdout 只输出最终结果或 JSON，进度与摘要写 stderr；退出码 `0` 正常、`2` 超时/被取消、`1` 错误。
-   - 提示词传 `-`（或不传位置参数）可从 stdin 管道读取：`echo 查询C盘剩余空间 | dwtool chat - --json`。
+      - 提示词传 `-`（或不传位置参数）可从 stdin 管道读取：`echo 查询C盘剩余空间 | dwtool chat - --json`。
+   - 通用退出码约定：`0` 成功、`1` 业务/参数/查询失败或运行错误、`2` 任务超时或被取消（仅 `chat`/任务执行类）、`3` 网络不可达（`schedule`/`checkin` 网络等待超时）、`130` Ctrl+C 手动中断。
 2. 工具发现 + 统一工具调用（类似 MCP/Tool Schema 的 CLI 形态）：
    - 获取全部工具参数 Schema：`dwtool tools --json`（或 `dw-tools --json`）
    - 统一调用工具：`dwtool tools call <工具名> --args '<JSON>'`
-   - Windows 下含双引号的 JSON 经 `.cmd` 转发易丢引号，推荐走标准输入：`{"text":"查询时间","json":true}` 通过 stdin 传给 `dw-tools call chat --args -`（也支持 `--args-file <path>`）。
+   - 带子命令的工具（`trash`、`workspace`、`schedule`、`bridge`）需传 `"subcommand"` 键，例如 `{"subcommand":"status","json":true}` 传给 `bridge` 会执行 `bridge status --json`（完整子命令参数在 Schema 的 `subcommands_detail` 中列出）。
+   - 不支持内嵌调用 `login`（交互扫码）、`tool`（交互控制台）、`acp`（长驻服务）、`tools`（嵌套自调用），请在终端独立运行。
+   - Windows 下含双引号或 `&`、`|`、`%`、`^`、换行等特殊字符的 JSON/prompt 经 `.cmd` `%*` 转发可能被 cmd.exe 截断或解释执行，务必走标准输入：`{"text":"查询时间","json":true}` 通过 stdin 传给 `dw-tools call chat --args -`（也支持 `--args-file <path>`），或直接运行 `python -m dwtk.cli`（设 `PYTHONPATH=<HOME>\lib`）并传参数列表。
    - 原生技能查询：`dw-tools --skills`（等价于 `dwtool skills`）。
 3. 标准 ACP（Agent Client Protocol）stdio 服务：
    - 生成客户端配置：`dwtool acp --print-config`（命令为 `python -m dwtk.cli acp`，环境变量 `PYTHONPATH=<HOME>\lib`）
@@ -35,7 +38,7 @@
 | 类别 | 规范子命令 | 垫片启动器 | 说明 |
 |---|---|---|---|
 | Agent | `chat`（别名 `ask/run/exec`） | `dw-chat` | 给豆包工作本体派活（支持 `--account --session --cwd --permission --timeout --json --new --visible`） |
-| Agent | `bridge` | `dw-bridge` | `status` / `sessions [--json]` / `stop` |
+| Agent | `bridge` | `dw-bridge` | `status [--json]` / `sessions [--limit N] [--json]`（停止实例用 `dwtool stop <别名>`） |
 | Agent | `acp` | `dw-acp` | `--print-config` 输出 ACP 配置；否则启动 stdio 服务 |
 | Agent | `models` | `dw-models` | 官方签名接口查询当前账号模型菜单与上下文窗口（只读） |
 | Agent | `skills` | `dw-skills` | 官方签名接口查询账号可用原生技能列表 |
@@ -46,11 +49,11 @@
 | 账号 | `switch`（别名 `open`） | `dw-switch` | 切换/打开指定别名；省略别名在 TTY 下出菜单 |
 | 账号 | `stop` | `dw-stop` | 只关闭 Toolkit Profile 实例（`--force` 强杀仍限定该 Profile） |
 | 账号 | `remove`（别名 `rm`） | `dw-remove` | 移入回收站；`--list-trash` / `--restore <名>` / `--purge <名>` / `--empty-trash` |
-| 账号 | `trash` | `dw-trash` | 回收站列表 |
+| 账号 | `trash` | `dw-trash` | 回收站管理：`list` / `restore <文件名>` / `purge <文件名> -y` |
 | 账号 | `audit` | `dw-audit` | 只查询各账号签到/额度状态、不执行签到（可带别名只查一个号，`--json`） |
 | 自动化 | `checkin` | `dw-checkin` | 对所有或指定账号执行每日签到（后端幂等） |
 | 自动化 | `schedule` | `dw-schedule` | `install [--time HH:MM]`（登录后联网签到，可选每日定时）/ `status [--json]` / `run [--via-task]` / `remove` |
-| 工作区 | `workspace` | `dw-workspace` | `init <路径>` / `apply` / `rollback` / `status`（Junction 共享 skills，可无损回滚） |
+| 工作区 | `workspace` | `dw-workspace` | `init [--dir <路径>] [--skills-dir <路径>]` / `apply` / `rollback` / `status`（Junction 共享 skills，可无损回滚） |
 | 系统 | `doctor` | `dw-doctor` | 环境与兼容性自检；`--probe` 深度探测；`--inspect-logs` 导出日志取证 |
 | 系统 | `cleanup` | `dw-cleanup` | 清理 Toolkit 自有 `tmp` 陈旧项与过期普通日志；`--dry-run` 只预览；保护 `checkin.log` |
 | 系统 | `help` | `dw-help` | 五组命令总览；`help <命令>` 等价于 `<命令> --help`；`--json` 输出清单 |

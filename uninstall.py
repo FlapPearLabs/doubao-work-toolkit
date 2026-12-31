@@ -42,12 +42,13 @@ def main(argv=None):
     from dwtk.schedule import TASK_NAME, task_status, remove_task
 
     st = task_status()
-    if st["installed"]:
+    if st.get("installed") or st.get("fallback_installed"):
         if args.remove_task:
             remove_task()
-            print("已注销计划任务:", TASK_NAME)
+            print("已注销计划任务并清理登录启动项兜底:", TASK_NAME)
         else:
-            print(f"提示：计划任务 {TASK_NAME} 仍存在，如需移除请加 --remove-task 重新执行 uninstall.py")
+            kind = "计划任务" if st.get("task_scheduler_installed") else "登录启动文件夹 VBS 兜底"
+            print(f"提示：{kind} {TASK_NAME} 仍存在（注意 lib 运行库已移除，建议加 --remove-task 一并清理）")
 
     if args.remove_path and sys.platform == "win32":
         from install import remove_user_path

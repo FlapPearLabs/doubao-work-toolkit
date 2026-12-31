@@ -146,6 +146,7 @@ dwtool schedule install --time 09:30
    - 不写 `PYTHONPATH` 环境变量，**即使删掉项目源码文件夹也能照常运行**（每次 `schedule install` 会自动同步最新运行库到 `lib`）。
 4. **并发互斥与原生幂等**：带跨进程文件锁避免重复并发；签到接口本身幂等（`idempotent=true`），当天已签过会直接跳过，开机重启多次也不会重复发奖。
 5. 日志统一以 UTF-8 追加写入 `~/.doubaowork-toolkit/logs/checkin.log`。由于登录触发器没有固定时间，`schedule status` 里“下次运行”显示 `N/A` 是 Windows 的正常表现。
+6. **权限受限兜底**：若当前 Windows 组策略禁止普通用户注册计划任务（COM 返回拒绝访问），`schedule install` 会自动在当前用户「启动」文件夹写入 `DoubaoWorkDailyCheckin.vbs`（UTF-16LE+BOM，支持中文用户名路径），同样隐藏窗口运行 `lib\scheduled_entry.py` 先等联网再签到。计划任务之后注册成功时会自动删掉该 VBS 防止双跑；`schedule remove` 会同时清理两者。
 
 > 提醒：多账号自动领取可能触发平台风控或受服务条款约束，请自行评估频率与账号数量。
 
@@ -195,7 +196,7 @@ dwtool stop 主号
 | `--json` / `--stream` | `--json` 输出结构化 JSON；`--stream` 把回复文本实时写入 stdout（两者同时用时优先 JSON） |
 | `--close-after` | 本次执行完后自动关闭由本次拉起的后台豆包工作实例 |
 
-退出码：`0` 正常完成；`2` 超时取消；`1` 执行错误；`130` Ctrl+C 手动取消。
+退出码：`0` 正常完成；`2` 任务超时或被取消；`1` 执行/业务/参数错误；`3` 网络不可达（自动签到等待网络超时）；`130` Ctrl+C 手动取消。（签到 `checkin`/`audit`、`usage` 查询在任一账号失败时同样返回 `1` 而非 `2`。）
 
 ### 3.2 ACP 协议方式（Agent Client Protocol，适合 Zed / OpenCode / 支持 ACP 的客户端）
 
@@ -354,6 +355,13 @@ python -m unittest discover -s tests -v
 
 # 2) 统一工具调用：通过标准输入传 JSON，避免 Windows .cmd 转发参数时吞双引号
 '{"text":"查询 C 盘剩余空间","session":"my-agent","json":true}' | & "$env:USERPROFILE\.doubaowork-toolkit\bin\dw-tools.cmd" call chat --args -
+
+# 3) 带子命令的工具传 subcommand 键（等价于 dwtool bridge status --json）
+'{"subcommand":"status","json":true}' | & "$env:USERPROFILE\.doubaowork-toolkit\bin\dw-tools.cmd" call bridge --args -
 ```
 
-也可以 `pip install -e .` 或 `python install.py --add-path`，让 Python `scripts` 或用户 PATH 直接暴露 `dw-*` 命令（`pyproject.toml` 中全部 27 个 script 均指向 `dwtk.cli:main`，由 `catalog.resolve_shim_argv` 自动按启动器文件名分发子命令）。
+> **特殊字符安全提示（Windows `.cmd` `%*` 限制）**：批处理启动器用 `%*` 透传参数时，`cmd.exe` 会把 `&`、`|`、`^`、`%`、未配对的双引号或换行当作批处理语法解释。凡 prompt 或 JSON 中包含这些字符或复杂多行内容，请务必走标准输入（`dw-chat - --json` 或 `dw-tools call <工具> --args -`，或用 `--args-file`），或不经 `.cmd` 而直接运行 `python -m dwtk.cli ...`（环境变量 `PYTHONPATH` 设为 `<HOME>\lib`，参数用列表传递）——`cmd.exe` 层无法靠 `%*` 转义完全消除该风险，stdin / 直调 Python 才是按字面值传递的确定安全通道。`tools call` 不支持内嵌调用交互式 `login`、`tool` 控制台和长驻 `acp` 服务。
+
+也可以 `pip install -e .` 或 `python install.py --add-path`，让 Python `scripts` 或用户 PATH 直接暴露 `dw-*` 命令（`pyproject.toml` 中全部 26 个 script 均指向 `dwtk.cli:main`，由 `catalog.resolve_shim_argv` 自动按启动器文件名分发子命令）。
+
+> **v0.3.1 修复说明**：本版本针对对抗式 Code Review 报告完成了完整修复与回归加固，包括：`tools call` 完整支持带子命令的工具（`bridge`/`trash`/`workspace`/`schedule`）及参数预校验；manifest 的 `callable_via_tools_call` 与实际执行闸门统一（禁止经 `tools call` 拉起交互扫码登录）；多账号会话严格隔离（禁止跨账号续接同一 `session_id` 或在 ACP 跨账号加载会话）；`cleanup` 遇到 Junction/符号链接只解除链接本身绝不删目标目录，且失败项不再计入已删除数；回收站恢复路径白名单校验；实例停止与强杀改为精确 `--user-data-dir` 匹配并排除自身进程链、防 PID 复用误杀主客户端；计划任务权限被拒时自动降级登录启动文件夹 VBS 兜底（恢复后自动互斥清理），`schedule remove` 幂等；退出码与文档/Schema 漂移全面校准。

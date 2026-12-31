@@ -39,8 +39,33 @@ def _subparsers_action(parser):
     return next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
 
 
+def _action_param_schema(act: argparse.Action) -> dict:
+    if isinstance(act, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+        ptype = "boolean"
+    elif act.type is int:
+        ptype = "integer"
+    elif act.type is float:
+        ptype = "number"
+    else:
+        ptype = "string"
+    opt = next((o for o in act.option_strings if o.startswith("--")), None)
+    if not opt and act.option_strings:
+        opt = act.option_strings[0]
+    default = act.default if isinstance(act.default, (str, int, float, bool, type(None))) else None
+    return {
+        "name": act.dest,
+        "flag": opt,
+        "positional": not bool(act.option_strings),
+        "type": ptype,
+        "required": bool(act.required or (not act.option_strings and act.nargs != "?")),
+        "default": default,
+        "choices": list(act.choices) if act.choices else None,
+        "help": act.help or "",
+    }
+
+
 def _build_tools_manifest() -> list:
-    """从 argparse 实时解析器生成工具与参数 Schema 清单（供 tools --json 与 help --json 共用）。"""
+    """从 argparse 实时解析器生成工具与参数 Schema 清单（含子命令参数详情，供 tools --json 与 help --json 共用）。"""
     parser = build_parser()
     sub_action = _subparsers_action(parser)
     manifest = []
@@ -48,69 +73,61 @@ def _build_tools_manifest() -> list:
         subp = sub_action.choices[spec["name"]]
         params = []
         subcommands = []
+        subcommands_detail = []
+        subcommand_dest = None
         for act in subp._actions:
             if isinstance(act, argparse._HelpAction):
                 continue
             if isinstance(act, argparse._SubParsersAction):
-                subcommands = sorted(set(act.choices.keys()))
+                subcommand_dest = act.dest
+                seen_canon = set()
+                for sname in sorted(set(act.choices.keys())):
+                    child = act.choices[sname]
+                    canon_sname = child.prog.split()[-1]
+                    if canon_sname in seen_canon:
+                        continue
+                    seen_canon.add(canon_sname)
+                    subcommands.append(canon_sname)
+                    subcommands_detail.append(
+                        {
+                            "name": canon_sname,
+                            "help": child.description or "",
+                            "parameters": [
+                                _action_param_schema(ca)
+                                for ca in child._actions
+                                if not isinstance(ca, (argparse._HelpAction, argparse._SubParsersAction))
+                            ],
+                        }
+                    )
+                subcommands.sort()
                 continue
-            if isinstance(act, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
-                ptype = "boolean"
-            elif act.type is int:
-                ptype = "integer"
-            elif act.type is float:
-                ptype = "number"
-            else:
-                ptype = "string"
-            opt = next((o for o in act.option_strings if o.startswith("--")), None)
-            if not opt and act.option_strings:
-                opt = act.option_strings[0]
-            default = act.default if isinstance(act.default, (str, int, float, bool, type(None))) else None
-            params.append(
-                {
-                    "name": act.dest,
-                    "flag": opt,
-                    "positional": not bool(act.option_strings),
-                    "type": ptype,
-                    "required": bool(act.required or (not act.option_strings and act.nargs != "?")),
-                    "default": default,
-                    "choices": list(act.choices) if act.choices else None,
-                    "help": act.help or "",
-                }
-            )
-        manifest.append(
-            {
-                "name": spec["name"],
-                "shim": spec["shims"][0],
-                "shims": list(spec["shims"]),
-                "aliases": list(spec.get("aliases") or []),
-                "category": spec["category"],
-                "summary": spec["summary"],
-                "interactive": bool(spec["interactive"]),
-                "long_running": bool(spec["long_running"]),
-                "callable_via_tools_call": not (spec["interactive"] or spec["long_running"] or spec["name"] == "tools"),
-                "parameters": params,
-                "subcommands": subcommands,
-                "examples": list(spec.get("examples") or []),
-            }
-        )
+            params.append(_action_param_schema(act))
+        item = {
+            "name": spec["name"],
+            "shim": spec["shims"][0],
+            "shims": list(spec["shims"]),
+            "aliases": list(spec.get("aliases") or []),
+            "category": spec["category"],
+            "summary": spec["summary"],
+            "interactive": bool(spec["interactive"]),
+            "long_running": bool(spec["long_running"]),
+            "callable_via_tools_call": catalog.is_tools_callable(spec),
+            "parameters": params,
+            "subcommands": subcommands,
+            "examples": list(spec.get("examples") or []),
+        }
+        if subcommand_dest:
+            item["subcommand_parameter"] = "subcommand"
+            item["subcommand_dest"] = subcommand_dest
+            item["subcommands_detail"] = subcommands_detail
+        manifest.append(item)
     return manifest
 
 
-def tool_args_to_argv(tool_name: str, arg_dict: dict) -> list:
-    """纯转换：把 JSON 参数字典转换为子命令 CLI argv（供 tools call 调用）。"""
-    if not isinstance(arg_dict, dict):
-        raise DWTKError("tools call 的 --args 必须是 JSON 对象（如 '{\"text\":\"你好\"}'）")
-    parser = build_parser()
-    sub_action = _subparsers_action(parser)
-    cn = catalog.canonical_name(tool_name)
-    if cn not in sub_action.choices:
-        raise DWTKError(f"未知工具/命令: {tool_name}")
-    subp = sub_action.choices[cn]
-
+def _scope_action_map(p: argparse.ArgumentParser):
     by_key = {}
     positionals = []
-    for act in subp._actions:
+    for act in p._actions:
         if isinstance(act, (argparse._HelpAction, argparse._SubParsersAction)):
             continue
         by_key[act.dest] = act
@@ -120,21 +137,24 @@ def tool_args_to_argv(tool_name: str, arg_dict: dict) -> list:
             by_key[opt] = act
         if not act.option_strings:
             positionals.append(act)
+    return by_key, positionals
 
-    # 常见别名：text -> prompt
-    arg_dict = dict(arg_dict)
-    if cn == "chat" and "text" in arg_dict and "prompt" not in arg_dict:
-        arg_dict["prompt"] = arg_dict.pop("text")
 
+def _as_bool(val) -> bool:
+    if isinstance(val, str):
+        return val.strip().lower() not in ("false", "0", "no", "off", "")
+    return bool(val)
+
+
+def _scope_to_tokens(p: argparse.ArgumentParser, remaining: dict) -> list:
+    """把作用域 parser 的参数键值转换为位置参数在前、选项参数按定义顺序在后的 token 列表（原地消费 remaining）。"""
+    by_key, positionals = _scope_action_map(p)
     matched = {}
-    for k, v in arg_dict.items():
+    for k in list(remaining.keys()):
         act = by_key.get(k)
-        if act is None:
-            raise DWTKError(f"命令 '{cn}' 不支持参数 '{k}'（可运行 dwtool help {cn} 查看参数名）")
-        matched[act.dest] = v
-
+        if act is not None:
+            matched[act.dest] = remaining.pop(k)
     pos_args = []
-    opt_args = []
     for act in positionals:
         if act.dest in matched and matched[act.dest] is not None:
             val = matched[act.dest]
@@ -142,17 +162,17 @@ def tool_args_to_argv(tool_name: str, arg_dict: dict) -> list:
                 pos_args.extend(str(x) for x in val)
             else:
                 pos_args.append(str(val))
-
-    for act in subp._actions:
+    opt_args = []
+    for act in p._actions:
         if isinstance(act, (argparse._HelpAction, argparse._SubParsersAction)) or not act.option_strings or act.dest not in matched:
             continue
         val = matched[act.dest]
         opt = next((o for o in act.option_strings if o.startswith("--")), act.option_strings[0])
         if isinstance(act, argparse._StoreTrueAction):
-            if val:
+            if _as_bool(val):
                 opt_args.append(opt)
         elif isinstance(act, argparse._StoreFalseAction):
-            if val is False:
+            if not _as_bool(val):
                 opt_args.append(opt)
         elif val is not None:
             if isinstance(val, list):
@@ -160,8 +180,63 @@ def tool_args_to_argv(tool_name: str, arg_dict: dict) -> list:
                     opt_args.extend([opt, str(item)])
             else:
                 opt_args.extend([opt, str(val)])
+    return pos_args + opt_args
 
-    return [cn] + pos_args + opt_args
+
+def tool_args_to_argv(tool_name: str, arg_dict: dict) -> list:
+    """纯转换：把 JSON 参数字典转换为子命令 CLI argv（支持带子命令的工具，转换后用真实 parser 预校验）。"""
+    import contextlib
+    import io
+
+    if not isinstance(arg_dict, dict):
+        raise DWTKError("tools call 的 --args 必须是 JSON 对象（如 '{\"text\":\"你好\"}'）")
+    parser = build_parser()
+    sub_action = _subparsers_action(parser)
+    cn = catalog.canonical_name(tool_name)
+    if cn not in sub_action.choices or cn not in [s["name"] for s in catalog.COMMAND_SPECS]:
+        raise DWTKError(f"未知工具/命令: {tool_name}")
+    subp = sub_action.choices[cn]
+    remaining = dict(arg_dict)
+    if cn == "chat" and "text" in remaining and "prompt" not in remaining:
+        remaining["prompt"] = remaining.pop("text")
+
+    top_tokens = _scope_to_tokens(subp, remaining)
+    child_tokens = []
+    sp_acts = [a for a in subp._actions if isinstance(a, argparse._SubParsersAction)]
+    if sp_acts:
+        sp_act = sp_acts[0]
+        canonical_sub_names = sorted(set(c.prog.split()[-1] for c in sp_act.choices.values()))
+        v_generic = remaining.pop("subcommand", None)
+        v_dest = remaining.pop(sp_act.dest, None)
+        if v_generic is not None and v_dest is not None and v_generic != v_dest:
+            raise DWTKError(f"参数冲突: 'subcommand'={v_generic!r} 与 '{sp_act.dest}'={v_dest!r} 不一致")
+        sub_name = v_generic if v_generic is not None else v_dest
+        if not sub_name:
+            raise DWTKError(f"命令 '{cn}' 需要指定子命令：传参数 'subcommand'（可选: {', '.join(canonical_sub_names)}）")
+        sub_name = str(sub_name)
+        if sub_name not in sp_act.choices or sub_name not in canonical_sub_names:
+            mapped = sp_act.choices.get(sub_name)
+            if mapped is not None:
+                sub_name = mapped.prog.split()[-1]
+            else:
+                raise DWTKError(f"命令 '{cn}' 不支持子命令 '{sub_name}'（可选: {', '.join(canonical_sub_names)}）")
+        child_p = sp_act.choices[sub_name]
+        child_tokens = [sub_name] + _scope_to_tokens(child_p, remaining)
+
+    if remaining:
+        keys = "、".join(sorted(str(k) for k in remaining.keys()))
+        raise DWTKError(f"命令 '{cn}' 不支持参数: {keys}（可运行 dwtool help {cn} 查看参数名与子命令参数）")
+
+    out = [cn] + top_tokens + child_tokens
+    err_buf = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err_buf):
+            parser.parse_args(list(out))
+    except SystemExit as e:
+        lines = [ln.strip() for ln in err_buf.getvalue().splitlines() if ln.strip()]
+        detail = lines[-1] if lines else f"argparse 退出码 {e.code}"
+        raise DWTKError(f"命令 '{cn}' 参数缺失或不合法：{detail}") from None
+    return out
 
 
 # ---------- 各子命令实现 ----------
@@ -351,7 +426,7 @@ def cmd_checkin(args) -> int:
         for r in results:
             print(f"  {icon_map.get(r['status'], '-')} {r['alias']:<12} [{r['status']}] {r['message']}")
     good = {"success", "already", "ok"}
-    return 0 if all(r["status"] in good for r in results) else 2
+    return 0 if all(r["status"] in good for r in results) else 1
 
 
 def cmd_audit(args) -> int:
@@ -468,16 +543,21 @@ def cmd_workspace(args) -> int:
 def cmd_schedule(args) -> int:
     if args.schedule_cmd == "install":
         r = schedule.install_task(args.time)
-        print(f"已注册 Windows 自动签到任务 '{r['task_name']}'")
+        if r.get("trigger_kind") == "startup_vbs_fallback":
+            print(f"已启用自动签到兜底触发器 '{r['task_name']}'（登录启动文件夹模式）")
+        else:
+            print(f"已注册 Windows 自动签到任务 '{r['task_name']}'")
+        if r.get("warning"):
+            print(f"提示: {r['warning']}")
         print(f"触发方式: {r['trigger']}")
         print(f"独立运行目录: {r['runtime_lib']}（不依赖项目源码目录，不弹命令行黑窗）")
-        print(f"执行命令: {r['command']}")
+        print(f"执行命令: {r['command']} {r.get('arguments') or ''}".strip())
         print(f"日志文件: {r['log']}")
         print("提醒：多账号自动访问可能受平台风控或服务条款约束；如需取消运行 dwtool schedule remove。")
         return 0
     if args.schedule_cmd == "remove":
         schedule.remove_task()
-        print("已删除自动签到定时任务。")
+        print("已删除自动签到定时任务及登录启动项兜底（若原本不存在则视为已完成）。")
         return 0
     if args.schedule_cmd == "run":
         if args.via_task:
@@ -494,7 +574,10 @@ def cmd_schedule(args) -> int:
     if not st["installed"]:
         print("自动签到计划任务: 未安装（可用 dwtool schedule install 开启）")
         return 0
-    trigger_label = {"logon": "登录 Windows 时触发", "daily_time": f"每日定时（{st.get('trigger_detail') or ''}）", "boot": "系统启动时", "unknown": "未知"}.get(st.get("trigger_type"), st.get("trigger_type"))
+    if st.get("trigger_kind") == "startup_vbs_fallback":
+        trigger_label = "登录 Windows 时（启动文件夹兜底）"
+    else:
+        trigger_label = {"logon": "登录 Windows 时触发", "daily_time": f"每日定时（{st.get('trigger_detail') or ''}）", "boot": "系统启动时", "unknown": "未知"}.get(st.get("trigger_type"), st.get("trigger_type"))
     lib_str = str(schedule.runtime_lib_dir())
     self_contained = lib_str in (st.get("arguments") or "") or lib_str in (st.get("command") or "")
     print(f"自动签到计划任务: 已安装 ({st['task_name']})")
@@ -556,7 +639,10 @@ def cmd_chat(args) -> int:
             file=sys.stderr,
             flush=True,
         )
-    return 0 if (not res["timed_out"] and res["stop_reason"] == "end_turn") else 2
+    ok = not res["timed_out"] and res["stop_reason"] == "end_turn"
+    if ok:
+        return 0
+    return 2 if (res.get("timed_out") or res.get("stop_reason") == "cancelled") else 1
 
 
 def cmd_bridge(args) -> int:
@@ -743,7 +829,9 @@ def cmd_usage(args) -> int:
     )
     if args.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
-        return 0
+        if rep.get("local_only"):
+            return 0
+        return 0 if all(a.get("ok") for a in rep.get("accounts") or []) else 1
     lb = rep["local_bridge_tasks"]
     print("=== 本地桥接任务用量统计 ===")
     print(f"今日任务: {lb['tasks_today']} 次；近 {lb['window_days']} 天任务: {lb['tasks_in_window']} 次（正常完成 {lb['completed_end_turn']}，超时 {lb['timed_out']}）")
@@ -831,7 +919,7 @@ def cmd_usage(args) -> int:
                 print(f"          {idx:2d}. {rec.get('time') or '-'} | {amt_str if amt_str is not None else '-'} | {rec.get('title') or '-'}")
         elif used_tot and used_tot > 0 and not (qbd and qbd.get("batches")):
             print("      （说明：该账号赠送池已产生消耗，消耗去向见上方各额度池 used_amount 汇总）")
-    return 0 if all(a.get("ok") for a in rep["accounts"]) else 2
+    return 0 if all(a.get("ok") for a in rep["accounts"]) else 1
 
 
 def cmd_tools(args) -> int:
@@ -843,8 +931,15 @@ def cmd_tools(args) -> int:
     if args.tools_action:
         if args.tools_action != "call" or not args.name:
             raise DWTKError("tools 子操作格式：dwtool tools call <工具名> --args '<JSON对象>'")
-        if args.name in ("tools", "tool", "acp"):
-            raise DWTKError(f"'{args.name}' 是交互式控制台或长驻 stdio 服务，不支持内嵌 tools call，请直接作为子命令运行")
+        try:
+            spec = catalog.find_spec(args.name)
+        except KeyError:
+            raise DWTKError(f"未知工具 '{args.name}'（运行 dwtool tools 查看全部工具）") from None
+        if not catalog.is_tools_callable(spec):
+            raise DWTKError(
+                f"'{spec['name']}' 是交互式命令（如扫码登录/控制台）或长驻服务，不支持内嵌 tools call，"
+                "请在终端直接作为独立命令运行"
+            )
         raw_args = args.args
         if args.args_file:
             try:
@@ -862,7 +957,9 @@ def cmd_tools(args) -> int:
         try:
             return int(main(argv) or 0)
         except SystemExit as e:
-            return int(e.code or 0)
+            # argparse 参数错误的 SystemExit(2) 属于调用参数错误，统一映射为 1（2 只保留给超时/取消）
+            code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+            return 1 if code == 2 else code
 
     manifest = _build_tools_manifest()
     if args.json:

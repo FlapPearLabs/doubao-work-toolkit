@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import cdp, process
-from .paths import DWTKError, home_dir
+from .paths import DWTKError, home_dir, walk_json_by_keys
 from .vault import (
     add_or_update_profile,
     cookie_backup_dir,
@@ -31,19 +31,8 @@ def has_session_cookie(port: int) -> bool:
 
 
 def _walk_keys(obj, wanted: set, depth: int = 0, max_depth: int = 6):
-    if depth > max_depth:
-        return []
-    found = []
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if str(k).lower() in wanted:
-                found.append((str(k).lower(), v))
-            if isinstance(v, (dict, list)):
-                found.extend(_walk_keys(v, wanted, depth + 1, max_depth))
-    elif isinstance(obj, list):
-        for item in obj[:20]:
-            found.extend(_walk_keys(item, wanted, depth + 1, max_depth))
-    return found
+    # 保持原有调用签名（含 depth 偏移），底层委托给共享 JSON 遍历器（J-02）
+    return walk_json_by_keys(obj, wanted, max_depth=max(max_depth - depth, 0), max_list_items=20, case_insensitive=True)
 
 
 def extract_identity(info_resp: dict) -> tuple:
@@ -101,8 +90,6 @@ def login_by_qr(
     timeout_s: float = 300.0,
     close_after: bool = False,
     allow_tombstone: bool = False,
-    export_cookies: bool = True,
-    reuse_profile_dir: bool = True,
 ) -> dict:
     from .vault import load_profiles, sanitize_alias
 
@@ -110,7 +97,7 @@ def login_by_qr(
     profiles = load_profiles()
     existing = profiles.get(alias)
     slug = slug_for_alias(alias)
-    if existing and existing.get("user_data_dir") and reuse_profile_dir:
+    if existing and existing.get("user_data_dir"):
         udd = Path(existing["user_data_dir"])
     else:
         udd = profile_user_data_dir(slug)
@@ -139,22 +126,21 @@ def login_by_qr(
                         raise DWTKError(f"该账号 (uid={uid[:3]}***) 曾执行过 remove；确认要重新录入请显式加 --allow-tombstone。")
                     print(f"\n[3/4] 检测到登录成功（uid={ (uid[:3] + '***' + uid[-3:]) if uid else '已获取会话' }）")
                     cookie_backup_path = ""
-                    if export_cookies:
-                        try:
-                            blob = cdp.export_all_cookies_encrypted(port)
-                            import os, tempfile
-                            cbp = cookie_backup_dir() / f"{udd.parent.name}.cookies.dpapi"
-                            cbp.parent.mkdir(parents=True, exist_ok=True)
-                            fd, tmp = tempfile.mkstemp(prefix=cbp.name + ".", dir=str(cbp.parent))
-                            with os.fdopen(fd, "wb") as f:
-                                f.write(blob)
-                                f.flush()
-                                os.fsync(f.fileno())
-                            os.chmod(tmp, 0o600)
-                            os.replace(tmp, str(cbp))
-                            cookie_backup_path = str(cbp)
-                        except Exception as e:
-                            print(f"      （Cookie 加密备份未完成，但 Profile 本地凭据仍然有效: {e}）")
+                    try:
+                        blob = cdp.export_all_cookies_encrypted(port)
+                        import os, tempfile
+                        cbp = cookie_backup_dir() / f"{udd.parent.name}.cookies.dpapi"
+                        cbp.parent.mkdir(parents=True, exist_ok=True)
+                        fd, tmp = tempfile.mkstemp(prefix=cbp.name + ".", dir=str(cbp.parent))
+                        with os.fdopen(fd, "wb") as f:
+                            f.write(blob)
+                            f.flush()
+                            os.fsync(f.fileno())
+                        os.chmod(tmp, 0o600)
+                        os.replace(tmp, str(cbp))
+                        cookie_backup_path = str(cbp)
+                    except Exception as e:
+                        print(f"      （Cookie 加密备份未完成，但 Profile 本地凭据仍然有效: {e}）")
                     final_alias, prof = add_or_update_profile(
                         alias,
                         udd,

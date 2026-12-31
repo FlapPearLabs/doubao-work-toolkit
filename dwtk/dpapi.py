@@ -98,8 +98,3 @@ def write_encrypted_file(path: Path, plaintext: bytes) -> None:
         except OSError:
             pass
         raise
-
-
-def read_encrypted_file(path: Path) -> bytes:
-    path = Path(path)
-    return unprotect_bytes(path.read_bytes())

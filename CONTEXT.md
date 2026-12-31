@@ -169,4 +169,20 @@
   - `AGWGetActivityRewardQuota({})` → `POST /alice/commerce/sale/subscription/activity_reward_quota/`，本号实测仅返回 `service_current_time`，作为附加 `activity_reward_quota.summary_fields` 保留。
 - 注意：新增额度批次 `end_time` 示例 `1801218559279`（epoch 毫秒）转换本地时间字符串已实测正确；沙盒环境内尽量避免在 PowerShell 管道里用 `python -` 直接冷启动客户端（偶发触发客户端外壳尝试写安装目录 `debug.log`/`*.tmp` 被宿主策略拦截），改用正式 `.cmd` 入口 `dw-usage.cmd` 实测冷启动稳定通过。
 
+## 10. v0.3.1 对抗式审查修复与根因复盘（diagnosing-bugs 闭环）
+
+### 10.1 修复前确认的真实根因假设（均先跑出红灯回归测试再改代码）
+1. **浅层遍历 + 双套闸门（H1）**：`_build_tools_manifest` 与 `tool_args_to_argv` 跳过 `argparse._SubParsersAction`，导致 `bridge/trash/workspace/schedule` 在 `tools --json` 中无子命令参数、经 `tools call` 转换 100% 失败，缺参触发的 argparse `SystemExit(2)` 被当成超时取消退出码返回；同时 manifest 用 `interactive/long_running/name=="tools"` 判可调用，而 `cmd_tools` 硬编码只拦 `tools/tool/acp`，使 `login` 可被 `tools call` 拉起扫码、`tools` 可自嵌套。
+2. **先 `resolve()` 跟随链接 + 先记账后删除（H2）**：`cleanup._try_remove` 先 `resolve()` 把 Junction 解引用成真实目标目录再做 `is_symlink()`（恒为 False）和 `rmtree(resolved)`，实测会删掉 Home 内被链接指向的真实工作区目录；且非 dry-run 在 `try` 之前就 append `removed`、dry-run 不累加 `freed_bytes`。
+3. **会话记录缺账号归属校验（H3）**：`bridge.prompt` 按全局 `session_id` 命中 `bridge_sessions.json` 后直接取出另一账号的 `conversation_id` 并覆盖记录 `account`，`acp` 的 `session/load` 亦不校验服务端默认账号。
+4. **裸子串匹配与杀前未复核归属（H4）**：`_terminate_pids_matching` 用 PowerShell `.Contains(user_data_dir)` 全量扫进程（仅排除 `powershell*`，漏 `pwsh`），会把脚本参数/路径里提到该目录的无关进程一起 `/F /T` 杀掉，且不排除调用方祖先链；`_request_graceful_exit` 只查 `pid_alive` 不查命令行，PID 复用时会给主客户端发 WM_CLOSE；`extract_switch` 对无引号路径遇空格即断。
+5. **计划任务单通道依赖 + 退出码/文档契约分散（H5）**：COM 注册失败直接抛错无登录启动项兜底，计划任务已存在时重复降级可能造成双跑；`checkin`/`usage` 把业务失败返成 `2` 或 `0`；文档手写的 `27 个 script`、`bridge stop`、`-s`、`init <路径>` 等与代码漂移。
+
+### 10.2 架构与工程防再发措施
+- **单一谓词/单一 schema 源**：`catalog.is_tools_callable(spec)` 同时驱动 manifest 的 `callable_via_tools_call` 与 `cmd_tools` 闸门；`tool_args_to_argv` 统一递归遍历顶层与子命令作用域，并在返回前用真实 `parser.parse_args` 预校验（把 `SystemExit` 转成 `DWTKError`），测试断言 manifest 标为不可调用的工具运行时 100% 拒绝。
+- **“不跟随链接”优先于“事后检查”**：文件删除 API 一律先走词法路径边界（直接子项白名单），先判 reparse point/链接分支再处理普通文件；删除普通目录前先剥离内部嵌套重解析点；写台账在操作成功之后。
+- **凭证/会话/进程都绑定归属上下文**：会话记录不可变归属账号 `account` 在每次续聊/加载时强制校验；进程操作统一走 `command_line_matches_user_data_dir`（解析 `--user-data-dir` 后比较规范化路径）并排除 `os.getpid()` 祖先链。
+- **回归测试文件**：`tests/test_review_regressions.py` 22 个测试覆盖上述全部根因与边界（所有测试隔离 `DWTK_HOME` 与 `APPDATA`）；文档一致性断言（`pyproject` script 数 vs README、`llms.txt` 命令名与参数）直接写入测试，防止后续改代码不同步文档。
+- **经核实不采纳/部分采纳的审查项**：`dpapi.unprotect_bytes` 被 `doctor` 使用保留；仅删除纯测试引用的 `read_encrypted_file` 与生产未用的 `schedule.build_task_tr`（对应测试改为直接测 `install_task` 产出的真实命令参数）；`cmd_acp` 含 `--print-config` JSON 配置生成逻辑并非纯转发，保留该 handler 包装；账号/权限/超时等显式 kwargs 边界清晰，不为了消 Data Clumps 而引入隐式 context 对象。Windows `.cmd` `%*` 的元字符风险属批处理解释器固有限制，提供 stdin / `--args-file` / 直调 `python -m dwtk.cli` 的安全通道并在文档显著位置警示。
+
 

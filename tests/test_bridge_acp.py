@@ -25,6 +25,9 @@ class FakeBridge:
     def _resolve_profile(self):
         return self.account or "主号", {}
 
+    def resolve_account(self):
+        return self._resolve_profile()
+
     def prompt(self, text, session_id=None, conversation_id=None, timeout=None, cwd=None, on_chunk=None, on_status=None, cancel_event=None):
         self.last_cwd = cwd
         if on_status:

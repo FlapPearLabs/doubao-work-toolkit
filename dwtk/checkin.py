@@ -16,7 +16,7 @@ import time
 from typing import Optional
 
 from . import cdp, process
-from .paths import DWTKError
+from .paths import DWTKError, find_first_json_scalar
 from .vault import load_profiles, resolve_alias, update_checkin_result
 
 STATUS_PATH = "/alice/ug/campaign/landing/get"
@@ -42,43 +42,35 @@ def _err_msg(resp: dict) -> str:
 
 
 def _find_value(obj, key: str, depth: int = 0):
-    if depth > 8:
-        return None
-    if isinstance(obj, dict):
-        if key in obj and isinstance(obj[key], (bool, int, str)):
-            return obj[key]
-        for v in obj.values():
-            if isinstance(v, (dict, list)):
-                r = _find_value(v, key, depth + 1)
-                if r is not None:
-                    return r
-    elif isinstance(obj, list):
-        for item in obj[:30]:
-            r = _find_value(item, key, depth + 1)
-            if r is not None:
-                return r
-    return None
+    # 共享 JSON 树查找（J-02）：保持原行为——只接受 bool/int/str 标量
+    return find_first_json_scalar(
+        obj, [key], predicate=lambda v: isinstance(v, (bool, int, str)), max_depth=max(8 - depth, 0), max_list_items=30
+    )
 
 
 def _find_campaign_code(obj, depth: int = 0) -> str:
-    if depth > 8:
-        return ""
-    if isinstance(obj, dict):
-        for k in ("campaign_group_code", "campaignGroupCode"):
-            v = obj.get(k)
-            if isinstance(v, str) and 0 < len(v.strip()) <= 80:
-                return v.strip()
-        for v in obj.values():
-            if isinstance(v, (dict, list)):
-                r = _find_campaign_code(v, depth + 1)
+    # 注意：需在父字典内先检查两个候选键再下钻（与原逐键优先逻辑一致）
+    def _walk(node, d):
+        if d > max(8 - depth, 0):
+            return None
+        if isinstance(node, dict):
+            for k in ("campaign_group_code", "campaignGroupCode"):
+                v = node.get(k)
+                if isinstance(v, str) and 0 < len(v.strip()) <= 80:
+                    return v.strip()
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    r = _walk(v, d + 1)
+                    if r:
+                        return r
+        elif isinstance(node, list):
+            for item in node[:30]:
+                r = _walk(item, d + 1)
                 if r:
                     return r
-    elif isinstance(obj, list):
-        for item in obj[:30]:
-            r = _find_campaign_code(item, depth + 1)
-            if r:
-                return r
-    return ""
+        return None
+
+    return _walk(obj, 0) or ""
 
 
 def query_status(port: int, scene: Optional[str] = None) -> dict:

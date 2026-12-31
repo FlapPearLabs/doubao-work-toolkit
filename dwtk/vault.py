@@ -67,6 +67,25 @@ def resolve_alias(query: str, profiles: Optional[dict] = None) -> str:
     raise DWTKError(f"找不到账号 '{query}'；可用 `dwtool list` 查看已保存账号")
 
 
+def select_profile(account_query: Optional[str] = None, profiles: Optional[dict] = None) -> tuple:
+    """统一选择默认/指定账号档案：显式别名/UID -> 主号 -> 唯一账号 -> 最早创建账号。
+
+    供 BridgeClient 与 web_session 共用（J-01），避免多处回退规则漂移。
+    """
+    profiles = load_profiles() if profiles is None else profiles
+    if not profiles:
+        raise DWTKError("尚未保存任何豆包工作账号，请先运行: dwtool login <别名>")
+    if account_query:
+        key = resolve_alias(account_query, profiles)
+    elif "主号" in profiles:
+        key = "主号"
+    elif len(profiles) == 1:
+        key = next(iter(profiles.keys()))
+    else:
+        key = sorted(profiles.keys(), key=lambda k: profiles[k].get("created_at", 0))[0]
+    return key, profiles[key]
+
+
 def cookie_backup_dir() -> Path:
     p = home_dir() / "vault" / "cookies"
     p.mkdir(parents=True, exist_ok=True)
@@ -249,13 +268,34 @@ def restore_from_trash(trash_name: str) -> str:
         profiles = load_profiles()
         if alias in profiles:
             raise DWTKError(f"当前账号库已存在同名别名 '{alias}'，请先改名或移除后再恢复")
-        archived_from, archived_to = tmeta.get("archived_from"), tmeta.get("archived_to")
+        archived_from = tmeta.get("archived_from") or ""
+        archived_to = tmeta.get("archived_to") or ""
+        # 与 purge_trash 同级并更严格的路径白名单：所有移动前先完成校验，避免篡改回收站 JSON 任意搬移目录
+        profiles_root = (home_dir() / "profiles").resolve()
+        trash_data_root = (home_dir() / "vault" / ".trash-data").resolve()
+
+        if archived_from:
+            af_p = Path(archived_from).resolve()
+            if not is_inside(af_p, profiles_root) or af_p == profiles_root or af_p.parent != profiles_root:
+                raise DWTKError(f"回收站记录归档来源路径非法（必须位于 profiles 下的一级目录）: {archived_from}")
+        if archived_to:
+            at_p = Path(archived_to).resolve()
+            if not is_inside(at_p, trash_data_root) or at_p == trash_data_root or at_p.parent != trash_data_root:
+                raise DWTKError(f"回收站记录归档目标路径非法（必须位于 vault/.trash-data 下的一级目录）: {archived_to}")
+
+        restored_from_archive = False
         if archived_to and archived_from and os.path.isdir(archived_to):
             if os.path.exists(archived_from):
                 raise DWTKError(f"原目录已被占用，无法原位恢复: {archived_from}")
             os.makedirs(str(Path(archived_from).parent), exist_ok=True)
-            shutil.move(archived_to, archived_from)
-            rec["user_data_dir"] = str(Path(archived_from) / "User Data")
+            shutil.move(str(Path(archived_to).resolve()), str(Path(archived_from).resolve()))
+            rec["user_data_dir"] = str(Path(archived_from).resolve() / "User Data")
+            restored_from_archive = True
+
+        udd_final = rec.get("user_data_dir") or ""
+        if not udd_final or not is_inside(udd_final, profiles_root):
+            raise DWTKError(f"回收站记录中的 user_data_dir 不在 Toolkit profiles 目录内，拒绝恢复: {udd_final}")
+        rec["user_data_dir"] = str(Path(udd_final).resolve()) if restored_from_archive else udd_final
         profiles[alias] = rec
         save_profiles(profiles)
         tomb = load_tombstones()

@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from . import VERSION
+from . import VERSION, vault
 from .bridge import BridgeClient, BridgeError, create_session_record, get_session_record
 from .paths import DWTKError, home_dir
 
@@ -99,6 +99,20 @@ class ACPServer:
         self.workers = []           # 正在运行的 prompt 线程
         self.bridge_factory = bridge_factory or self._default_bridge_factory
 
+    def _session_matches_server_account(self, rec_account: Optional[str]) -> bool:
+        """校验会话记录的归属账号是否与 ACP 服务默认账号冲突（防止跨号加载串号）。"""
+        if not self.default_account or not rec_account:
+            return True
+        try:
+            srv_alias, _ = vault.select_profile(self.default_account)
+        except Exception:
+            srv_alias = self.default_account
+        try:
+            rec_alias = vault.resolve_alias(rec_account)
+        except Exception:
+            rec_alias = rec_account
+        return srv_alias == rec_alias
+
     def _default_bridge_factory(self, account: Optional[str]) -> BridgeClient:
         return BridgeClient(
             account=account or self.default_account,
@@ -173,7 +187,7 @@ class ACPServer:
             acct = _meta.get("account") or self.default_account
             bridge = self.bridge_factory(acct)
             try:
-                alias, _ = bridge._resolve_profile()
+                alias, _ = bridge.resolve_account()
             except Exception:
                 alias = acct or ""
             rec = create_session_record(alias, cwd=params.get("cwd"), title="")
@@ -187,6 +201,12 @@ class ACPServer:
             rec = get_session_record(sid)
             if rec is None:
                 self._reply_err(req_id, -32602, f"未知 sessionId: {sid}")
+                return True
+            if not self._session_matches_server_account(rec.get("account")):
+                self._reply_err(
+                    req_id, -32602,
+                    f"会话 {sid} 属于账号 '{rec.get('account')}'，与当前 ACP 服务绑定账号 '{self.default_account}' 不一致，拒绝跨号加载",
+                )
                 return True
             with self._state_lock:
                 if sid not in self.sessions:
@@ -225,6 +245,12 @@ class ACPServer:
                     "lock": threading.Lock(),
                 }
                 self.sessions[sid] = entry
+            if not self._session_matches_server_account(entry["record"].get("account")):
+                self._reply_err(
+                    req_id, -32602,
+                    f"会话 {sid} 属于账号 '{entry['record'].get('account')}'，与当前 ACP 服务账号 '{self.default_account}' 不一致",
+                )
+                return
             if not entry["lock"].acquire(blocking=False):
                 self._reply_err(req_id, -32000, "该会话已有正在执行的任务，请等待完成或先取消")
                 return
