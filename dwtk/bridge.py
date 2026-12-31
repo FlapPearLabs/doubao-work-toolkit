@@ -389,6 +389,7 @@ class BridgeClient:
         conversation_id: Optional[str] = None,
         timeout: Optional[float] = None,
         permission: Optional[str] = None,
+        cwd: Optional[str] = None,
         on_chunk: Optional[Callable[[str], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
@@ -404,6 +405,8 @@ class BridgeClient:
             rec = get_session_record(session_id)
             if rec and not conversation_id:
                 conversation_id = rec.get("conversation_id") or None
+            if not cwd and rec:
+                cwd = rec.get("cwd") or None
 
         if not conversation_id and session_id and session_id.isdigit():
             # 调用方直接传入原生数字会话 ID 续聊
@@ -413,7 +416,7 @@ class BridgeClient:
                 "account": alias,
                 "conversation_id": conversation_id,
                 "title": text[:40],
-                "cwd": None,
+                "cwd": cwd or None,
                 "created_at": time.time(),
             }
             session_id = rec["session_id"]
@@ -425,9 +428,11 @@ class BridgeClient:
                 "account": alias,
                 "conversation_id": conversation_id or None,
                 "title": text[:40],
-                "cwd": None,
+                "cwd": cwd or None,
                 "created_at": time.time(),
             }
+        elif rec is not None and cwd:
+            rec["cwd"] = cwd
 
         timeout_s = float(timeout or self.default_timeout)
         policy = permission or self.permission
@@ -437,9 +442,11 @@ class BridgeClient:
 
         with file_lock(lock_name, timeout=max(timeout_s, 60.0)):
             t_start = time.monotonic()
+            is_new_conv = not bool(conversation_id)
             self._ensure_native_target()
             baseline = self._open_conversation(conversation_id)
-            self._send_prompt(text)
+            send_text = f"[工作目录: {cwd}]\n{text}" if (cwd and is_new_conv) else text
+            self._send_prompt(send_text)
 
             emitted = ""
             last_text = ""
@@ -539,6 +546,8 @@ class BridgeClient:
                     "cwd": None,
                 }
                 base_rec["conversation_id"] = conv_id or base_rec.get("conversation_id")
+                if cwd:
+                    base_rec["cwd"] = cwd
                 if not base_rec.get("title"):
                     base_rec["title"] = text[:40]
                 try:
@@ -546,13 +555,34 @@ class BridgeClient:
                 except Exception:
                     pass
 
+            duration_s = round(time.monotonic() - t_start, 2)
+            try:
+                import datetime as _dt
+
+                from .insights import record_local_usage_event
+
+                record_local_usage_event(
+                    {
+                        "ts": time.time(),
+                        "date": _dt.datetime.now().astimezone().strftime("%Y-%m-%d"),
+                        "account": alias,
+                        "session_id": session_id,
+                        "conversation_id": conv_id,
+                        "duration_seconds": duration_s,
+                        "stop_reason": stop_reason,
+                        "timed_out": timed_out,
+                    }
+                )
+            except Exception:
+                pass
+
             return {
                 "account": alias,
                 "session_id": session_id,
                 "conversation_id": conv_id,
                 "text": (emitted or last_text or "").strip(),
                 "steps": steps_seen,
-                "duration_seconds": round(time.monotonic() - t_start, 2),
+                "duration_seconds": duration_s,
                 "stop_reason": stop_reason,
                 "timed_out": timed_out,
             }

@@ -248,6 +248,7 @@ class ACPServer:
                     session_id=sid,
                     conversation_id=rec.get("conversation_id"),
                     timeout=self.timeout,
+                    cwd=rec.get("cwd"),
                     on_chunk=lambda d: self._send_chunk(sid, d, thought=False),
                     on_status=_on_status,
                     cancel_event=cancel_ev,
