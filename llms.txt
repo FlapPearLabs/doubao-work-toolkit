@@ -1,0 +1,81 @@
+# Doubao Work Toolkit (doubao-work-toolkit)
+
+> 为豆包工作（DoubaoWork 桌面客户端）提供多账号隔离、扫码凭据入库、登录联网自动签到、工作区 Junction 一致性，以及让其他 AI Agent 直接指挥豆包工作本体（本地 Agent，非网页聊天）操作电脑设备的统一 CLI / JSON 工具调用 / ACP 接口。
+
+纯 Python 标准库（Python 3.9+，Windows），零第三方依赖，不修改客户端安装目录或 exe。
+类比 workbuddy-toolkit 的 `wb-*` 体系，本项目提供 `dwtool`（= `dwtk` = `dw`）主命令与一套 `dw-*` 快捷命令，并附带交互控制台 `dw-tool` 与机器可读工具清单 `dw-tools`。
+
+## 安装后的路径（默认 Toolkit Home = `%USERPROFILE%\.doubaowork-toolkit`）
+
+- 自包含运行库：`<HOME>\lib\dwtk`（命令只依赖这里，不依赖 git clone 的源码目录）
+- 启动器目录：`<HOME>\bin`（含 `dwtool.cmd`、`dw.cmd`、全部 `dw-*.cmd` 共 26 个启动器，另有计划任务辅助 `dwtk-scheduled-checkin.cmd`）
+- ACP 配置示例：`<HOME>\bin\acp-config.json`
+- 计划任务：`DoubaoWorkDailyCheckin`（登录 Windows 触发，自动等待网络连通后对所有已入库账号签到；由 `dwtool schedule` 管理）
+
+## 外部 AI Agent 最该用的三条入口
+
+1. 直接下发任务给豆包工作干活（推荐，已实测执行 PowerShell 查询主机名等）：
+   `dwtool chat "帮我查询本机当前时间和 C 盘剩余空间" --account 主号 --session work-1 --json`
+   - 或垫片：`dw-chat --json "..."`
+   - `--session` 传自定义字符串或上次返回的 `session_id` / 原生 `conversation_id` 即可多轮续聊；加 `--new` 强制开新任务。
+   - `--cwd <dir>` 为新任务指定工作目录提示；`--permission allow|deny|manual` 控制原生界面权限弹窗点击策略（默认 `allow` 仅点“允许本次”，不勾“始终允许”）。
+   - stdout 只输出最终结果或 JSON，进度与摘要写 stderr；退出码 `0` 正常、`2` 超时/被取消、`1` 错误。
+   - 提示词传 `-`（或不传位置参数）可从 stdin 管道读取：`echo 查询C盘剩余空间 | dwtool chat - --json`。
+2. 工具发现 + 统一工具调用（类似 MCP/Tool Schema 的 CLI 形态）：
+   - 获取全部工具参数 Schema：`dwtool tools --json`（或 `dw-tools --json`）
+   - 统一调用工具：`dwtool tools call <工具名> --args '<JSON>'`
+   - Windows 下含双引号的 JSON 经 `.cmd` 转发易丢引号，推荐走标准输入：`{"text":"查询时间","json":true}` 通过 stdin 传给 `dw-tools call chat --args -`（也支持 `--args-file <path>`）。
+   - 原生技能查询：`dw-tools --skills`（等价于 `dwtool skills`）。
+3. 标准 ACP（Agent Client Protocol）stdio 服务：
+   - 生成客户端配置：`dwtool acp --print-config`（命令为 `python -m dwtk.cli acp`，环境变量 `PYTHONPATH=<HOME>\lib`）
+   - 启动服务：`dw-acp --account 主号`（支持 `initialize`、`session/new`、`session/prompt`、`session/cancel`、流式 `session/update`）
+
+## 命令速查（dw-<子命令> 与 dwtool <子命令> 等价）
+
+| 类别 | 规范子命令 | 垫片启动器 | 说明 |
+|---|---|---|---|
+| Agent | `chat`（别名 `ask/run/exec`） | `dw-chat` | 给豆包工作本体派活（支持 `--account --session --cwd --permission --timeout --json --new --visible`） |
+| Agent | `bridge` | `dw-bridge` | `status` / `sessions [--json]` / `stop` |
+| Agent | `acp` | `dw-acp` | `--print-config` 输出 ACP 配置；否则启动 stdio 服务 |
+| Agent | `models` | `dw-models` | 官方签名接口查询当前账号模型菜单与上下文窗口（只读） |
+| Agent | `skills` | `dw-skills` | 官方签名接口查询账号可用原生技能列表 |
+| Agent | `usage` | `dw-usage` | 账号剩余额度 + 各类/各窗口/各批次额度消耗量与进度条（含每批到期时间）+ 签到等赠送入账流水 + 积分消耗流水；`--records N` 控制明细条数（默认 10，0 不拉流水），`--record-type consume/receive/all` 指定流水类型，`--local` 只查本地 |
+| 账号 | `login` | `dw-login` | 扫码登录入库（自动提取昵称/uid，DPAPI 备份 Cookie） |
+| 账号 | `list`（别名 `ls`） | `dw-list` | 列出已入库账号与状态 |
+| 账号 | `status` | `dw-status` | 账号与运行实例详情（`--json` 含 `trash_count`） |
+| 账号 | `switch`（别名 `open`） | `dw-switch` | 切换/打开指定别名；省略别名在 TTY 下出菜单 |
+| 账号 | `stop` | `dw-stop` | 只关闭 Toolkit Profile 实例（`--force` 强杀仍限定该 Profile） |
+| 账号 | `remove`（别名 `rm`） | `dw-remove` | 移入回收站；`--list-trash` / `--restore <名>` / `--purge <名>` / `--empty-trash` |
+| 账号 | `trash` | `dw-trash` | 回收站列表 |
+| 账号 | `audit` | `dw-audit` | 只查询各账号签到/额度状态、不执行签到（可带别名只查一个号，`--json`） |
+| 自动化 | `checkin` | `dw-checkin` | 对所有或指定账号执行每日签到（后端幂等） |
+| 自动化 | `schedule` | `dw-schedule` | `install [--time HH:MM]`（登录后联网签到，可选每日定时）/ `status [--json]` / `run [--via-task]` / `remove` |
+| 工作区 | `workspace` | `dw-workspace` | `init <路径>` / `apply` / `rollback` / `status`（Junction 共享 skills，可无损回滚） |
+| 系统 | `doctor` | `dw-doctor` | 环境与兼容性自检；`--probe` 深度探测；`--inspect-logs` 导出日志取证 |
+| 系统 | `cleanup` | `dw-cleanup` | 清理 Toolkit 自有 `tmp` 陈旧项与过期普通日志；`--dry-run` 只预览；保护 `checkin.log` |
+| 系统 | `help` | `dw-help` | 五组命令总览；`help <命令>` 等价于 `<命令> --help`；`--json` 输出清单 |
+| 系统 | `tools` | `dw-tools` | 工具 Schema 清单、`tools call` 统一调用、`--skills` 查原生技能 |
+| 系统 | `tool` | `dw-tool` | 中文交互式控制台（带面包屑返回、自然语言连续指挥豆包工作、退出输出操作审计报告） |
+
+## 快速开始
+
+```powershell
+python install.py --no-input --add-path          # 安装自包含 lib 和 dw-* 启动器（可选 --add-path）
+python install.py --no-input --with-checkin      # 顺带开启“登录联网后自动签到”计划任务
+dwtool doctor --json                             # 自检（应全部 OK）
+dwtool login 主号                                # 扫码添加账号（可多次添加不同别名）
+dwtool schedule install                          # 开机/登录且联网后自动签到
+dwtool chat "帮我查看 D 盘剩余空间" --json         # 让豆包工作操作电脑干活
+```
+
+## 安全红线（所有 Agent 必读）
+
+- 永远不要按进程名批量结束 `DoubaoWork.exe`；关闭实例只能用 `dwtool stop <别名>`（内部严格按 `--user-data-dir` 属于 `<HOME>\profiles\` 匹配），避免误杀用户正在使用的主客户端。
+- 不要读取或外发 Cookie 明文文件（如 `Default\Network\Cookies`）或 `security_center` 内容；工具自身备份均经 Windows DPAPI 加密。
+- 不修改 `DoubaoWork.exe` 所在安装目录；启动子进程由 `process.py` 自动加 `--disable-logging --log-file=...` 并把 cwd 放在 `<HOME>\tmp`。
+
+## 文档导航
+
+- 完整命令参数与示例：[`docs/command-reference.md`](docs/command-reference.md)
+- 安装、架构与安全边界说明：[`README.md`](README.md)
+- 逆向依据、接口模块出处与踩坑记录：[`CONTEXT.md`](CONTEXT.md)
